@@ -1,0 +1,17 @@
+# Scratch notes — never commit
+idea.md
+
+# Build output
+/nanos3
+/nanos3.exe
+bin/
+dist/
+coverage.out
+coverage.html
+
+# Local dev state
+/tmp/
+/data/
+*.log
+.env
+mise.local.toml

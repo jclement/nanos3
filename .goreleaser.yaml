@@ -1,0 +1,98 @@
+version: 2
+
+project_name: nanos3
+
+before:
+  hooks:
+    - go mod tidy
+
+builds:
+  - id: nanos3
+    main: .
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - linux
+      - darwin
+      - windows
+    goarch:
+      - amd64
+      - arm64
+    ldflags:
+      - -s -w -X main.version={{.Version}}
+
+archives:
+  - id: default
+    formats: [tar.gz]
+    format_overrides:
+      - goos: windows
+        formats: [zip]
+    files:
+      - README.md
+      - LICENSE
+
+checksum:
+  name_template: "checksums.txt"
+
+changelog:
+  use: github-native
+
+release:
+  github:
+    owner: jclement
+    name: nanos3
+
+brews:
+  - name: nanos3
+    repository:
+      owner: jclement
+      name: homebrew-tap
+      token: "{{ .Env.HOMEBREW_TAP_TOKEN }}"
+    directory: Formula
+    homepage: https://github.com/jclement/nanos3
+    description: Tiny S3-compatible object store with a live web dashboard
+    license: MIT
+    install: |
+      bin.install "nanos3"
+    test: |
+      system "#{bin}/nanos3", "--version"
+
+dockers:
+  - id: nanos3-amd64
+    use: buildx
+    goos: linux
+    goarch: amd64
+    dockerfile: Dockerfile
+    image_templates:
+      - ghcr.io/jclement/nanos3:{{ .Version }}-amd64
+    build_flag_templates:
+      - --platform=linux/amd64
+      - --label=org.opencontainers.image.title=nanos3
+      - --label=org.opencontainers.image.description=Tiny S3-compatible object store with a live web dashboard
+      - --label=org.opencontainers.image.source=https://github.com/jclement/nanos3
+      - --label=org.opencontainers.image.version={{ .Version }}
+      - --label=org.opencontainers.image.licenses=MIT
+  - id: nanos3-arm64
+    use: buildx
+    goos: linux
+    goarch: arm64
+    dockerfile: Dockerfile
+    image_templates:
+      - ghcr.io/jclement/nanos3:{{ .Version }}-arm64
+    build_flag_templates:
+      - --platform=linux/arm64
+      - --label=org.opencontainers.image.title=nanos3
+      - --label=org.opencontainers.image.description=Tiny S3-compatible object store with a live web dashboard
+      - --label=org.opencontainers.image.source=https://github.com/jclement/nanos3
+      - --label=org.opencontainers.image.version={{ .Version }}
+      - --label=org.opencontainers.image.licenses=MIT
+
+docker_manifests:
+  - name_template: ghcr.io/jclement/nanos3:{{ .Version }}
+    image_templates:
+      - ghcr.io/jclement/nanos3:{{ .Version }}-amd64
+      - ghcr.io/jclement/nanos3:{{ .Version }}-arm64
+  - name_template: ghcr.io/jclement/nanos3:latest
+    image_templates:
+      - ghcr.io/jclement/nanos3:{{ .Version }}-amd64
+      - ghcr.io/jclement/nanos3:{{ .Version }}-arm64

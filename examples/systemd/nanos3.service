@@ -1,0 +1,37 @@
+# /etc/systemd/system/nanos3.service
+#
+#   sudo install -m 600 nanos3.env /etc/nanos3.env   # optional settings
+#   sudo systemctl enable --now nanos3
+#   sudo journalctl -u nanos3 | head        # the first-run admin password
+#
+# Data lives in /var/lib/nanos3 (created and owned automatically via
+# DynamicUser + StateDirectory).
+
+[Unit]
+Description=nanos3 S3-compatible object store
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/nanos3 --data /var/lib/nanos3 --retain 30d --scrub-interval 24h
+EnvironmentFile=/etc/nanos3.env
+DynamicUser=yes
+StateDirectory=nanos3
+Restart=on-failure
+
+# Hardening: nanos3 needs nothing but its state directory and the network.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+# Uncomment to allow binding :443 directly (for --acme-host / --tailscale-tls):
+# AmbientCapabilities=CAP_NET_BIND_SERVICE
+# CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+
+[Install]
+WantedBy=multi-user.target

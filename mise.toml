@@ -1,0 +1,84 @@
+[tools]
+go = "1.26"
+goreleaser = "latest"
+golangci-lint = "latest"
+
+[env]
+# Every artifact is static and cross-compilable; nothing here needs libc.
+CGO_ENABLED = "0"
+
+# ---------------------------------------------------------------------------
+# The contract
+# ---------------------------------------------------------------------------
+
+[tasks.setup]
+description = "Zero to runnable: fetch modules and build once"
+run = ["go mod download", "go build ./..."]
+
+[tasks.dev]
+description = "Run nanos3 against a throwaway data directory in ./tmp"
+run = "./scripts/dev.sh"
+
+[tasks.test]
+description = "Run the full suite under the race detector"
+run = "go test -race ./..."
+
+[tasks.lint]
+description = "Vet, lint and check formatting — never mutates files"
+run = """
+go vet ./...
+golangci-lint run
+if [ -n "$(gofmt -l . | grep -v '^bin/')" ]; then
+	echo "these files need gofmt:"
+	gofmt -l . | grep -v '^bin/'
+	exit 1
+fi
+"""
+
+[tasks.fmt]
+description = "Format all Go source"
+run = "gofmt -w ."
+
+[tasks.check]
+description = "Everything CI runs: lint and tests"
+depends = ["lint", "test"]
+
+# ---------------------------------------------------------------------------
+# Development
+# ---------------------------------------------------------------------------
+
+[tasks.build]
+description = "Build the nanos3 binary into ./bin"
+run = "go build -o bin/nanos3 ."
+
+[tasks.install]
+description = "Install nanos3 into your GOBIN"
+run = "go install ."
+
+[tasks.cover]
+description = "Run tests and open the coverage report"
+run = """
+go test -race -covermode=atomic -coverprofile=coverage.out ./...
+go tool cover -func=coverage.out | tail -1
+go tool cover -html=coverage.out
+"""
+
+[tasks."dev:reset"]
+description = "Delete the local dev data directory and build output"
+run = "rm -rf tmp/ bin/ dist/ coverage.out"
+
+[tasks."dev:seed"]
+description = "Fill the dev instance with buckets and traffic so the dashboard has something to show"
+run = "./scripts/seed.sh"
+
+# ---------------------------------------------------------------------------
+# Release
+# ---------------------------------------------------------------------------
+
+[tasks.snapshot]
+description = "Build release artifacts locally without publishing"
+run = "goreleaser release --snapshot --clean"
+
+[tasks.release]
+description = "Bump the version, tag, and push — which triggers the release workflow"
+run = "./scripts/release.sh"

@@ -1,0 +1,63 @@
+# nanos3 on your tailnet, with TLS certs fetched straight from tailscaled.
+#
+# The tailscale sidecar joins your tailnet as machine "nanos3". nanos3 shares
+# its network namespace and serves HTTPS itself on :443, fetching (and
+# auto-renewing) the real Let's Encrypt certificate for
+# nanos3.<your-tailnet>.ts.net from tailscaled's LocalAPI socket — the same
+# mechanism Caddy uses. No reverse proxy, no serve config, nothing exposed to
+# the public internet, but clients that insist on valid TLS (like SnapSiphon)
+# are happy.
+#
+# Setup:
+#   1. In the Tailscale admin console, enable MagicDNS and HTTPS certificates
+#      (DNS -> HTTPS Certificates -> Enable).
+#   2. Create an auth key (Settings -> Keys; a reusable, tagged key works well).
+#   3. cp .env.example .env  and fill in the values.
+#   4. docker compose up -d
+#   5. docker compose logs nanos3 | head   -> the first-run admin password
+#   6. Open https://nanos3.<your-tailnet>.ts.net/admin, create a bucket, and
+#      point clients at the same host with path-style addressing.
+
+services:
+  tailscale:
+    image: tailscale/tailscale:latest
+    hostname: nanos3 # the tailnet machine name -> nanos3.<tailnet>.ts.net
+    environment:
+      - TS_AUTHKEY=${TS_AUTHKEY}
+      - TS_STATE_DIR=/var/lib/tailscale
+      - TS_SOCKET=/var/run/tailscale/tailscaled.sock
+      - TS_PERMIT_CERT_UID=1000 # let the nanos3 user fetch certs over the LocalAPI
+    volumes:
+      - tailscale-state:/var/lib/tailscale
+      - tailscale-socket:/var/run/tailscale
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    cap_add:
+      - net_admin
+    restart: unless-stopped
+
+  nanos3:
+    image: ghcr.io/jclement/nanos3:latest
+    network_mode: service:tailscale # share the sidecar's namespace; nanos3 is only reachable via the tailnet
+    depends_on:
+      - tailscale
+    environment:
+      - NANOS3_TAILSCALE_TLS=true
+      - NANOS3_LISTEN=:443
+      - NANOS3_SCRUB_INTERVAL=24h
+      # Defaults for buckets created in the dashboard:
+      - NANOS3_RETAIN=30d
+      - NANOS3_MAX_SIZE=${NANOS3_MAX_SIZE:-0}
+      # Optional: pin the dashboard password and the master key instead of
+      # letting nanos3 generate and store them in the data volume.
+      - NANOS3_ADMIN_PASSWORD=${NANOS3_ADMIN_PASSWORD:-}
+      - NANOS3_MASTER_KEY=${NANOS3_MASTER_KEY:-}
+    volumes:
+      - nanos3-data:/data
+      - tailscale-socket:/var/run/tailscale:ro
+    restart: unless-stopped
+
+volumes:
+  tailscale-state:
+  tailscale-socket:
+  nanos3-data:
