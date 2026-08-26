@@ -362,12 +362,12 @@ func (s *Store) CompleteMultipart(id string, req []CompletePart) (*Meta, error) 
 	if err != nil {
 		return nil, err
 	}
-	return s.CompleteMultipartForKey(id, info.Key, req, nil)
+	return s.CompleteMultipartForKey(id, info.Key, req, nil, PutCondition{})
 }
 
 // CompleteMultipartForKey assembles an upload after validating key binding,
 // part sizing/order, negotiated checksums, and any full-object checksums.
-func (s *Store) CompleteMultipartForKey(id, key string, req []CompletePart, expectedChecksums map[string]string) (*Meta, error) {
+func (s *Store) CompleteMultipartForKey(id, key string, req []CompletePart, expectedChecksums map[string]string, cond PutCondition) (*Meta, error) {
 	s.mpMu.Lock()
 	defer s.mpMu.Unlock()
 	info, err := s.loadUpload(id)
@@ -497,7 +497,7 @@ func (s *Store) CompleteMultipartForKey(id, key string, req []CompletePart, expe
 	}
 	etag := hex.EncodeToString(etagHash.Sum(nil)) + "-" + strconv.Itoa(len(req))
 	uploadBytes := s.uploadPartBytes(id)
-	meta, err := s.commit(info.Key, info.ContentType, etag, hex.EncodeToString(fullHash.Sum(nil)), computedChecksums, info.ChecksumType, info.Headers, tmp.Name(), total, PutCondition{}, uploadBytes)
+	meta, err := s.commit(info.Key, info.ContentType, etag, hex.EncodeToString(fullHash.Sum(nil)), computedChecksums, info.ChecksumType, info.Headers, tmp.Name(), total, cond, uploadBytes)
 	if err != nil {
 		return nil, err
 	}

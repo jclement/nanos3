@@ -1,0 +1,80 @@
+# nanos3 behind a Cloudflare Tunnel, with no ports published at all.
+#
+# Both services sit on a private compose network. cloudflared makes only
+# outbound connections to Cloudflare's edge and reaches nanos3 by service name,
+# so nothing is bound on the host and nanos3 is unreachable except through the
+# tunnel. TLS is terminated at Cloudflare; nanos3 speaks plain HTTP inside the
+# network.
+#
+# Because TLS is terminated upstream, nanos3 has to be told how to recover the
+# real client address — see NANOS3_IP_HEADERS below. Without it every request
+# looks like it came from cloudflared, which would put every visitor into a
+# single admin-login rate-limit bucket and drop the Secure flag from the
+# dashboard's session cookie.
+#
+# Setup:
+#   1. Zero Trust -> Networks -> Tunnels -> Create a tunnel (Cloudflared).
+#   2. Copy the tunnel token; put it in .env as CLOUDFLARE_TUNNEL_TOKEN.
+#   3. Add a public hostname to the tunnel, e.g. s3.example.com, pointing at
+#      the service http://nanos3:9000 — the compose service name, resolved on
+#      the private network below. Leave the HTTP "Host header" override EMPTY:
+#      SigV4 signs the Host header, so rewriting it fails every signature.
+#   4. cp .env.example .env  and fill in the values.
+#   5. docker compose up -d
+#   6. docker compose logs nanos3 | head   -> the first-run admin password
+#   7. Open https://s3.example.com/admin and check the "This connection" panel
+#      on the Settings page: it should show your real IP and report the
+#      detected proxy header as CF-Connecting-IP.
+#
+# Two Cloudflare limits worth knowing before you point a backup tool at this:
+#   - Proxied requests cap the body size (100 MB on free plans). Large objects
+#     need a multipart-capable client; most S3 SDKs do this automatically.
+#   - Use path-style addressing (s3.example.com/<bucket>/<key>). Virtual-host
+#     style would need a wildcard hostname on the tunnel as well.
+
+services:
+  nanos3:
+    image: ghcr.io/jclement/nanos3:latest
+    # No ports: — nanos3 is reachable only from this network.
+    networks:
+      - edge
+    environment:
+      - NANOS3_LISTEN=:9000
+
+      # Recover the client address from the header cloudflared sets. This is
+      # safe here for one specific reason: no port is published, so the only
+      # thing that can reach nanos3 is the tunnel. Publish a port and this
+      # becomes forgeable by anyone who finds it.
+      - NANOS3_IP_HEADERS=CF-Connecting-IP
+
+      # The canonical URL for the connection snippets in the dashboard.
+      - NANOS3_PUBLIC_HOST=${NANOS3_PUBLIC_HOST:-}
+
+      - NANOS3_SCRUB_INTERVAL=24h
+      # Defaults for buckets created in the dashboard:
+      - NANOS3_RETAIN=30d
+      - NANOS3_MAX_SIZE=${NANOS3_MAX_SIZE:-0}
+      # Optional: pin the dashboard password and the master key instead of
+      # letting nanos3 generate and store them in the data volume.
+      - NANOS3_ADMIN_PASSWORD=${NANOS3_ADMIN_PASSWORD:-}
+      - NANOS3_MASTER_KEY=${NANOS3_MASTER_KEY:-}
+    volumes:
+      - nanos3-data:/data
+    restart: unless-stopped
+
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    networks:
+      - edge
+    command: tunnel --no-autoupdate run
+    environment:
+      - TUNNEL_TOKEN=${CLOUDFLARE_TUNNEL_TOKEN}
+    depends_on:
+      - nanos3
+    restart: unless-stopped
+
+networks:
+  edge:
+
+volumes:
+  nanos3-data:

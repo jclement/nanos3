@@ -44,9 +44,8 @@ several buckets and somewhere to manage them.
 `/admin` is the whole interface, and it is the only way to create a bucket or
 mint a key — a leaked S3 credential cannot add or remove buckets.
 
-- **Live.** A server-sent-events stream pushes store figures every two seconds
-  and every S3 operation as it happens, so the activity feed is a `tail -f` for
-  your object store. No polling, no refresh button.
+- **Live.** Figures refresh on their own, and the log viewer tails the process
+  as it runs — no hunting for the terminal it was started from.
 - **Per bucket:** object count, size against its quota, trash held under
   retention, multipart uploads in flight, and every access key with when it was
   last used.
@@ -86,7 +85,7 @@ is optional except, in practice, `--data`.
 | | `NANOS3_MASTER_KEY` | *(generated)* | The key every S3 secret derives from, as hex or base64 (≥32 bytes). Stored in the data directory when unset |
 | `--show-password` | | | Print the stored admin password and exit |
 | `--metrics` | `NANOS3_METRICS` | off | Serve unauthenticated Prometheus metrics at `/metrics` |
-| `--region` | `NANOS3_REGION` | `us-east-1` | Region reported to clients (any region signs OK) |
+| `--region` | `NANOS3_REGION` | `earth-1` | Region reported to clients (any region signs OK) |
 | `--scrub-interval` | `NANOS3_SCRUB_INTERVAL` | `0` (off) | Periodically re-read every object and verify its checksum, e.g. `24h` |
 | `--multipart-ttl` | `NANOS3_MULTIPART_TTL` | `7d` | Auto-abort multipart uploads idle this long (`0` = never) |
 | `--acme-host` | `NANOS3_ACME_HOST` | | Public hostname: fetch/renew Let's Encrypt certs automatically, listen on :443 (+ :80 for challenges) |
@@ -94,7 +93,16 @@ is optional except, in practice, `--data`.
 | `--tailscale-tls` | `NANOS3_TAILSCALE_TLS` | off | Serve HTTPS with this node's `ts.net` cert, fetched from the local tailscaled |
 | `--tailscale-socket` | `NANOS3_TAILSCALE_SOCKET` | platform default | tailscaled LocalAPI socket path override |
 | `--tls-cert` / `--tls-key` | `NANOS3_TLS_CERT` / `_KEY` | | Serve HTTPS with your own certs |
+| `--hostname` | `NANOS3_HOSTNAME` | | Public hostname; a `*.ts.net` name serves TLS from Tailscale, anything else from Let's Encrypt |
+| `--ip-headers` | `NANOS3_IP_HEADERS` | | Forwarding headers to read the client address from, e.g. `CF-Connecting-IP`. Empty ignores them all |
+| `--public-host` | `NANOS3_PUBLIC_HOST` | *(autodetected)* | Base URL clients use, e.g. `https://s3.example.com`; shown in the dashboard's connection snippets |
 | `--log-level` | `NANOS3_LOG_LEVEL` | `info` | `debug` logs canonical requests on signature mismatches |
+
+Everything above is also editable in the dashboard and stored in
+`.nanos3/config.json`, so a bare `nanos3 --data <dir>` can be configured
+entirely from the browser. A flag or environment variable that *is* set wins
+for that run and shows in the dashboard as pinned, with the name you would have
+to change it under — an explicitly declared container stays declarative.
 
 These three are **defaults for newly created buckets**, prefilled into the
 create form. Each bucket then owns its own copy, editable in the dashboard:
@@ -195,6 +203,46 @@ it reveals your bucket names and volumes to anyone who can reach it. Leave it
 off unless the port is on a private network. Everything it reports is also on
 the dashboard, which is not public.
 
+## Access keys and roles
+
+Creating a bucket mints **no credentials**. Add keys afterwards, one per client,
+scoped to what that client actually does:
+
+| Role | May |
+|---|---|
+| `rw` | read, write, overwrite, delete |
+| `append` | read, and create objects that do not exist yet — never replace or delete one |
+| `ro` | `GET` and `HEAD` |
+
+`append` is the one worth reaching for on a backup target: an agent holding that
+key cannot destroy what it already wrote, even if the machine running it is
+compromised. It is enforced on every write path, including `CopyObject`,
+multipart completion, and the `POST /?delete` batch endpoint.
+
+That is a property of the **credential**. The bucket's own `appendOnly` setting
+is a property of the **data**: it refuses every overwrite and delete regardless
+of which key asks, so it survives a stolen read-write key. The two compose, and
+for anything ransomware should not be able to reach, set both.
+
+Secrets are derived from the master key rather than stored, so a key's secret
+can be revealed again in the dashboard instead of being lost at creation.
+
+## Building the dashboard
+
+`/admin` is a React + Tailwind single-page app talking to a JSON API at
+`/admin/api/v1`. Both are served by the same binary from the same origin — the
+SPA is compiled into it with `//go:embed`, so distribution is still one file
+with no runtime dependencies. Only the *build* gained a step.
+
+```sh
+mise run dev     # Vite hot-reloads React, air rebuilds and restarts Go
+mise run build   # builds the bundle, then embeds it in the binary
+```
+
+`mise run dev` prints a Vite URL — open that one, not the Go port: the Go
+process serves whatever bundle was last built, which during development is
+stale by design.
+
 ## Deploying on a tailnet (Tailscale + TLS)
 
 ```sh
@@ -207,7 +255,8 @@ dashboard and the S3 API are then both reachable only from your tailnet, over
 real TLS, with no ports open to the internet.
 
 See [examples/tailscale/](examples/tailscale/) for a Compose stack with a
-Tailscale sidecar, [examples/systemd/](examples/systemd/) for a hardened unit,
+Tailscale sidecar (or [examples/tailscale-serve/](examples/tailscale-serve/) to
+let `tailscale serve` terminate TLS instead), [examples/systemd/](examples/systemd/) for a hardened unit,
 and [examples/launchd/](examples/launchd/) for a Mac mini in a closet.
 
 ## Running behind a reverse proxy / Cloudflare Tunnel
@@ -220,6 +269,30 @@ header must reach nanos3 unmodified. Note that Cloudflare proxies cap request
 body size (100 MB on free plans), so very large uploads need a
 multipart-capable client or higher limits.
 
+One thing does need configuring. With TLS terminated upstream every request
+arrives from the proxy, so without help nanos3 would attribute them all to one
+address — putting every visitor into a single admin-login rate-limit bucket and
+dropping the `Secure` flag from the dashboard session cookie. Name the header
+your proxy sets:
+
+```sh
+nanos3 --data /srv/nanos3 --ip-headers CF-Connecting-IP
+```
+
+Setting this is a statement that **nanos3 is reachable only through that
+proxy**. Anyone who can open a connection directly can forge the header, and
+the address it yields is what gates admin login rate limiting — so bind to a
+private network, publish no ports, or firewall the listener. It is off by
+default and every such header is ignored until you name one.
+
+The Settings page has a **This connection** panel showing the address nanos3
+resolved for you and which header it came from, so you can confirm the setup
+rather than guess at it.
+
+See [examples/cloudflared/](examples/cloudflared/) for a Cloudflare Tunnel
+stack and [examples/tailscale-serve/](examples/tailscale-serve/) for the
+`tailscale serve` equivalent — both with no ports published at all.
+
 The dashboard needs one extra thing from a proxy: **do not buffer responses**,
 or the live event stream will arrive in one lump when you close the tab. nanos3
 sets `X-Accel-Buffering: no`, which nginx honours; other proxies may need
@@ -230,7 +303,7 @@ telling.
 No S3-API bucket management (buckets are created and deleted in the dashboard),
 no S3-API versioning (use retention instead; the version history in `trash/` is
 filesystem-level, not exposed through the API), no ACL/policy/tag enforcement
-beyond the read-write / read-only split, no website hosting, no notifications,
+beyond the read-write / append-only / read-only split, no website hosting, no notifications,
 no multi-user admin. Mutating an unsupported feature returns `NotImplemented`;
 it is never accepted and silently discarded.
 
@@ -274,7 +347,7 @@ while nanos3 is stopped.
 
 ```sh
 mise run setup      # zero to runnable
-mise run dev        # run against ./tmp/data, dashboard on :9000
+mise run dev        # hot reload: Vite for React, air for Go (open the Vite URL)
 mise run dev:seed   # fill it with buckets and traffic to look at
 mise run check      # lint + tests, the gate before calling anything done
 ```

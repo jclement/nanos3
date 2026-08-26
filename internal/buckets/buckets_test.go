@@ -76,15 +76,44 @@ func open(t *testing.T) (*Registry, string) {
 	return r, root
 }
 
-func TestSecretsAreDerivedNotStored(t *testing.T) {
-	r, root := open(t)
-	b, fresh, err := r.CreateBucket("photos", false, 0, 0)
+// seedKeys mints the read-write and read-only pair that CreateBucket used to
+// create implicitly, so tests needing credentials still have a pair to use.
+func seedKeys(t *testing.T, r *Registry, bucket string) []NewKey {
+	t.Helper()
+	var out []NewKey
+	for _, spec := range []struct {
+		role  Role
+		label string
+	}{{RoleRW, "read-write"}, {RoleRO, "read-only"}} {
+		k, err := r.CreateKey(bucket, spec.role, spec.label)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, k)
+	}
+	return out
+}
+
+func TestCreateBucketMintsNoKeys(t *testing.T) {
+	r, _ := open(t)
+	b, err := r.CreateBucket("photos", false, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(fresh) != 2 {
-		t.Fatalf("CreateBucket returned %d keys, want a read-write and a read-only", len(fresh))
+	// Creating somewhere to put data must not hand out a credential nobody
+	// asked for and now has to audit.
+	if len(b.Keys) != 0 {
+		t.Errorf("new bucket has %d keys, want none", len(b.Keys))
 	}
+}
+
+func TestSecretsAreDerivedNotStored(t *testing.T) {
+	r, root := open(t)
+	b, err := r.CreateBucket("photos", false, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fresh := seedKeys(t, r, "photos")
 
 	raw, err := os.ReadFile(filepath.Join(root, ConfigDir, configFile))
 	if err != nil {
@@ -128,13 +157,13 @@ func TestSecretsAreDerivedNotStored(t *testing.T) {
 
 func TestLookupScopesKeysToOneBucket(t *testing.T) {
 	r, _ := open(t)
-	if _, _, err := r.CreateBucket("photos", false, 0, 0); err != nil {
+	if _, err := r.CreateBucket("photos", false, 0, 0); err != nil {
 		t.Fatal(err)
 	}
-	_, other, err := r.CreateBucket("backups", false, 0, 0)
-	if err != nil {
+	if _, err := r.CreateBucket("backups", false, 0, 0); err != nil {
 		t.Fatal(err)
 	}
+	other := seedKeys(t, r, "backups")
 	bucket, secret, role, ok := r.Lookup(other[0].ID)
 	if !ok {
 		t.Fatal("Lookup failed for a key that exists")
@@ -152,11 +181,10 @@ func TestLookupScopesKeysToOneBucket(t *testing.T) {
 
 func TestRotateAndRevoke(t *testing.T) {
 	r, _ := open(t)
-	_, fresh, err := r.CreateBucket("photos", false, 0, 0)
-	if err != nil {
+	if _, err := r.CreateBucket("photos", false, 0, 0); err != nil {
 		t.Fatal(err)
 	}
-	old := fresh[0]
+	old := seedKeys(t, r, "photos")[0]
 
 	added, err := r.CreateKey("photos", RoleRW, "the NAS")
 	if err != nil {
@@ -188,7 +216,7 @@ func TestRotateAndRevoke(t *testing.T) {
 
 func TestUpdateBucketAppliesToLiveStore(t *testing.T) {
 	r, _ := open(t)
-	if _, _, err := r.CreateBucket("photos", false, 0, 0); err != nil {
+	if _, err := r.CreateBucket("photos", false, 0, 0); err != nil {
 		t.Fatal(err)
 	}
 	st := r.Store("photos")
@@ -206,7 +234,7 @@ func TestUpdateBucketAppliesToLiveStore(t *testing.T) {
 
 func TestDeleteBucketGuardsNonEmpty(t *testing.T) {
 	r, root := open(t)
-	if _, _, err := r.CreateBucket("photos", false, 0, 0); err != nil {
+	if _, err := r.CreateBucket("photos", false, 0, 0); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := r.Store("photos").Put("a.txt", "text/plain", strings.NewReader("hi"), nil); err != nil {
@@ -228,20 +256,20 @@ func TestDeleteBucketGuardsNonEmpty(t *testing.T) {
 
 func TestCreateBucketRejectsDuplicatesAndReserved(t *testing.T) {
 	r, _ := open(t)
-	if _, _, err := r.CreateBucket("photos", false, 0, 0); err != nil {
+	if _, err := r.CreateBucket("photos", false, 0, 0); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := r.CreateBucket("photos", false, 0, 0); err != ErrBucketExists {
+	if _, err := r.CreateBucket("photos", false, 0, 0); err != ErrBucketExists {
 		t.Errorf("duplicate create returned %v, want ErrBucketExists", err)
 	}
-	if _, _, err := r.CreateBucket("admin", false, 0, 0); err != ErrReserved {
+	if _, err := r.CreateBucket("admin", false, 0, 0); err != ErrReserved {
 		t.Errorf("reserved create returned %v, want ErrReserved", err)
 	}
 }
 
 func TestConfigSurvivesRestart(t *testing.T) {
 	r, root := open(t)
-	if _, _, err := r.CreateBucket("photos", true, 1<<20, time.Hour); err != nil {
+	if _, err := r.CreateBucket("photos", true, 1<<20, time.Hour); err != nil {
 		t.Fatal(err)
 	}
 	r2, err := Open(root, Defaults{})
@@ -271,10 +299,10 @@ func TestMasterKeyFromEnvironment(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, fresh, err := r.CreateBucket("photos", false, 0, 0)
-	if err != nil {
+	if _, err := r.CreateBucket("photos", false, 0, 0); err != nil {
 		t.Fatal(err)
 	}
+	fresh := seedKeys(t, r, "photos")
 	if _, err := os.Stat(filepath.Join(root, ConfigDir, masterFile)); !os.IsNotExist(err) {
 		t.Error("master.key was written even though the key came from the environment")
 	}
@@ -286,7 +314,7 @@ func TestMasterKeyFromEnvironment(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := r2.CreateBucket("photos", false, 0, 0); err != nil {
+	if _, err := r2.CreateBucket("photos", false, 0, 0); err != nil {
 		t.Fatal(err)
 	}
 	got, err := r2.Secret("photos", fresh[0].ID)

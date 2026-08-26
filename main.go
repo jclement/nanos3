@@ -31,6 +31,7 @@ import (
 	"github.com/jclement/nanos3/internal/buckets"
 	"github.com/jclement/nanos3/internal/server"
 	"github.com/jclement/nanos3/internal/store"
+	"github.com/jclement/nanos3/web"
 )
 
 var version = "dev" // set via -ldflags at release time
@@ -92,6 +93,107 @@ func acmeHostPolicy(acmeHost string, registry *buckets.Registry) autocert.HostPo
 	}
 }
 
+// lockedBy reports how the operator pinned a setting outside the dashboard, or
+// "" if they did not. A flag wins over the environment; both are reported in
+// the spelling the operator would have typed, because that is where they have
+// to go to change it.
+//
+// Environment variables need checking separately from flags: every default
+// here is already envOr(...), so a value that arrived from the environment is
+// indistinguishable from a built-in default by the time flag.Visit runs.
+func lockedBy(setFlags map[string]bool, flagName, envName string) string {
+	if setFlags[flagName] {
+		return "--" + flagName
+	}
+	if os.Getenv(envName) != "" {
+		return envName
+	}
+	return ""
+}
+
+// isTailnetName reports whether a hostname belongs to a tailnet, which is the
+// one case a public CA cannot issue for: .ts.net names resolve only inside the
+// tailnet, so the ACME HTTP-01 and TLS-ALPN-01 challenges can never be reached.
+func isTailnetName(host string) bool {
+	return strings.HasSuffix(strings.ToLower(strings.TrimSpace(host)), ".ts.net")
+}
+
+// resolveSettings layers the explicitly-supplied flags and environment over
+// the settings stored in the data directory. The stored value is the default
+// for everything the operator did not pin, which is what allows a bare
+// `nanos3 --data <dir>` to be configured entirely from the dashboard.
+//
+// It returns the settings to run with and, for each pinned field, the flag or
+// variable that pinned it, so the dashboard can grey the control out and say
+// where the real value lives instead of silently discarding an edit.
+func resolveSettings(stored buckets.Settings, setFlags map[string]bool, f flagValues) (buckets.Settings, map[string]string) {
+	eff := stored
+	locks := map[string]string{}
+	pin := func(field, flagName, envName string, apply func()) {
+		if src := lockedBy(setFlags, flagName, envName); src != "" {
+			locks[field] = src
+			apply()
+		}
+	}
+	pin("metrics", "metrics", "NANOS3_METRICS", func() { eff.Metrics = f.metrics })
+	pin("logLevel", "log-level", "NANOS3_LOG_LEVEL", func() { eff.LogLevel = f.logLevel })
+	pin("region", "region", "NANOS3_REGION", func() { eff.Region = f.region })
+	pin("ipHeaders", "ip-headers", "NANOS3_IP_HEADERS", func() { eff.IPHeaders = f.ipHeaders })
+	pin("publicHost", "public-host", "NANOS3_PUBLIC_HOST", func() { eff.PublicHost = f.publicHost })
+	return eff, locks
+}
+
+// resolveTLS decides how to serve TLS from the command line alone.
+//
+// The listen address and TLS deliberately never come from stored settings: a
+// wrong value here does nothing until the next restart, and by then the
+// dashboard that could have corrected it is unreachable. The launcher —
+// compose file, unit file, plist — owns the socket; the dashboard owns
+// behaviour.
+func resolveTLS(f flagValues) (mode buckets.TLSMode, acmeHost string) {
+	switch {
+	case f.hostname != "":
+		// One hostname picks the mechanism: a tailnet name can only be served
+		// by Tailscale, and anything else has to go to a public CA.
+		if isTailnetName(f.hostname) {
+			return buckets.TLSTailscale, ""
+		}
+		return buckets.TLSACME, f.hostname
+	case f.tsTLS:
+		return buckets.TLSTailscale, ""
+	case f.acmeHost != "":
+		return buckets.TLSACME, f.acmeHost
+	case f.tlsCert != "":
+		return buckets.TLSFiles, ""
+	}
+	return buckets.TLSOff, ""
+}
+
+// flagValues carries the raw flag values into resolveSettings so it can be
+// tested without a flag.FlagSet.
+type flagValues struct {
+	metrics                              bool
+	logLevel, region                     string
+	hostname                             string
+	ipHeaders, publicHost                string
+	tlsCert, tlsKey, acmeHost, acmeEmail string
+	tsTLS                                bool
+}
+
+// tlsDescription renders how TLS is configured, for the dashboard's read-only
+// network summary.
+func tlsDescription(mode buckets.TLSMode, acmeHost string) string {
+	switch mode {
+	case buckets.TLSFiles:
+		return "Certificate and key files"
+	case buckets.TLSACME:
+		return "Let's Encrypt for " + acmeHost
+	case buckets.TLSTailscale:
+		return "Tailscale node certificate"
+	}
+	return "None — plain HTTP"
+}
+
 // banner prints the first-run credentials to the terminal, and only to the
 // terminal: it deliberately does not go through the logger, so a password
 // cannot end up in a shipped log stream.
@@ -131,7 +233,7 @@ func main() {
 		listen      = flag.String("listen", envOr("NANOS3_LISTEN", ":9000"), "listen address (env NANOS3_LISTEN)")
 		dataDir     = flag.String("data", envOr("NANOS3_DATA", "./data"), "storage directory; buckets and configuration live here (env NANOS3_DATA)")
 		adminPass   = flag.String("admin-password", envOr("NANOS3_ADMIN_PASSWORD", ""), "admin password; one is generated and stored on first run if unset (env NANOS3_ADMIN_PASSWORD)")
-		region      = flag.String("region", envOr("NANOS3_REGION", "us-east-1"), "region reported to clients; any region is accepted for signing (env NANOS3_REGION)")
+		region      = flag.String("region", envOr("NANOS3_REGION", "earth-1"), "region reported to clients; any region is accepted for signing (env NANOS3_REGION)")
 		appendOnly  = flag.Bool("append-only", envBool("NANOS3_APPEND_ONLY"), "default for new buckets: disallow overwriting or deleting existing objects (env NANOS3_APPEND_ONLY)")
 		maxSizeStr  = flag.String("max-size", envOr("NANOS3_MAX_SIZE", "0"), "default for new buckets: maximum size, e.g. 50GB; 0 = unlimited (env NANOS3_MAX_SIZE)")
 		retainStr   = flag.String("retain", envOr("NANOS3_RETAIN", "0"), "default for new buckets: soft-delete window, e.g. 30d; 0 = hard deletes (env NANOS3_RETAIN)")
@@ -139,6 +241,9 @@ func main() {
 		tlsKey      = flag.String("tls-key", envOr("NANOS3_TLS_KEY", ""), "TLS private key file (env NANOS3_TLS_KEY)")
 		acmeHost    = flag.String("acme-host", envOr("NANOS3_ACME_HOST", ""), "public hostname for automatic Let's Encrypt certificates; implies listening on :443 with an :80 challenge listener (env NANOS3_ACME_HOST)")
 		acmeEmail   = flag.String("acme-email", envOr("NANOS3_ACME_EMAIL", ""), "contact email for Let's Encrypt registration (env NANOS3_ACME_EMAIL)")
+		publicHost  = flag.String("public-host", envOr("NANOS3_PUBLIC_HOST", ""), "public base URL clients use, e.g. https://s3.example.com; autodetected from the request when unset (env NANOS3_PUBLIC_HOST)")
+		ipHeaders   = flag.String("ip-headers", envOr("NANOS3_IP_HEADERS", ""), "comma-separated forwarding headers to read the client address from, e.g. CF-Connecting-IP (env NANOS3_IP_HEADERS)")
+		hostname    = flag.String("hostname", envOr("NANOS3_HOSTNAME", ""), "public hostname; a *.ts.net name serves TLS from Tailscale, anything else from Let's Encrypt (env NANOS3_HOSTNAME)")
 		tsTLS       = flag.Bool("tailscale-tls", envBool("NANOS3_TAILSCALE_TLS"), "fetch TLS certs for this node's ts.net name from the local tailscaled; implies listening on :443 (env NANOS3_TAILSCALE_TLS)")
 		tsSocket    = flag.String("tailscale-socket", envOr("NANOS3_TAILSCALE_SOCKET", ""), "path to the tailscaled LocalAPI socket, if not the platform default (env NANOS3_TAILSCALE_SOCKET)")
 		scrubStr    = flag.String("scrub-interval", envOr("NANOS3_SCRUB_INTERVAL", "0"), "re-verify object checksums on this interval, e.g. 24h; 0 = off (env NANOS3_SCRUB_INTERVAL)")
@@ -180,20 +285,28 @@ func main() {
 		fail("--tls-cert and --tls-key must be set together")
 	}
 	tlsModes := 0
-	for _, on := range []bool{*tlsCert != "", *acmeHost != "", *tsTLS} {
+	for _, on := range []bool{*tlsCert != "", *acmeHost != "", *tsTLS, *hostname != ""} {
 		if on {
 			tlsModes++
 		}
 	}
 	if tlsModes > 1 {
-		fail("configure only one of certificate files, ACME, or Tailscale TLS")
+		fail("configure only one of --hostname, certificate files, ACME, or Tailscale TLS")
 	}
 
 	var level slog.Level
 	if err := level.UnmarshalText([]byte(*logLevel)); err != nil {
 		fail("--log-level must be debug, info, warn, or error")
 	}
-	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
+	// A LevelVar rather than a fixed level: the dashboard can raise or lower
+	// verbosity on a running server, and every logger already handed out keeps
+	// pointing at it.
+	levelVar := new(slog.LevelVar)
+	levelVar.Set(level)
+	// Everything still goes to stderr; the buffer additionally keeps the most
+	// recent lines in memory so the dashboard can show them.
+	logs := server.NewLogBuffer(server.LogCapacity)
+	log := slog.New(logs.Handler(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: levelVar})))
 
 	maxSize, err := buckets.ParseSize(*maxSizeStr)
 	if err != nil {
@@ -220,7 +333,26 @@ func main() {
 		os.Exit(1)
 	}
 
-	tlsOn := *tlsCert != "" || *acmeHost != "" || *tsTLS
+	// Layer the explicitly-supplied flags over what the dashboard last saved.
+	setFlags := map[string]bool{}
+	flag.Visit(func(f *flag.Flag) { setFlags[f.Name] = true })
+	flags := flagValues{
+		metrics: *metricsFlag, logLevel: *logLevel, region: *region,
+		hostname: *hostname, ipHeaders: *ipHeaders, publicHost: *publicHost,
+		tlsCert: *tlsCert, tlsKey: *tlsKey,
+		acmeHost: *acmeHost, acmeEmail: *acmeEmail, tsTLS: *tsTLS,
+	}
+	settings, locks := resolveSettings(registry.Settings(), setFlags, flags)
+	tlsMode, acmeHostName := resolveTLS(flags)
+	listenAddr := *listen
+	if err := settings.Validate(); err != nil {
+		fail("settings:", err)
+	}
+	if err := level.UnmarshalText([]byte(settings.LogLevel)); err == nil {
+		levelVar.Set(level)
+	}
+
+	tlsOn := tlsMode != buckets.TLSOff
 
 	// Resolve the admin password. An explicitly configured one always wins and
 	// is never written to disk; otherwise nanos3 generates one on first run and
@@ -242,7 +374,7 @@ func main() {
 		banner([]string{
 			"nanos3 is ready.",
 			"",
-			"  " + adminURL(*listen, tlsOn),
+			"  " + adminURL(listenAddr, tlsOn),
 			"  password: " + password,
 			"",
 			"Stored in " + where,
@@ -252,8 +384,12 @@ func main() {
 
 	srv := server.New(server.Config{
 		Registry: registry,
-		Region:   *region,
-		Metrics:  *metricsFlag,
+		Settings: settings,
+		Locks:    locks,
+		LogLevel: levelVar,
+		Network:  server.NetworkInfo{Listen: listenAddr, TLS: tlsDescription(tlsMode, acmeHostName)},
+		Logs:     logs,
+		UI:       web.Dist(),
 		Version:  version,
 		// A password supplied by flag or environment cannot be changed from
 		// the dashboard: the stored file would be ignored and the change
@@ -262,7 +398,7 @@ func main() {
 	}, log)
 
 	httpSrv := &http.Server{
-		Addr:              *listen,
+		Addr:              listenAddr,
 		Handler:           srv,
 		ReadHeaderTimeout: 30 * time.Second,
 		IdleTimeout:       2 * time.Minute,
@@ -321,15 +457,15 @@ func main() {
 	var used, trash int64
 	registry.Each(func(_ string, st *store.Store) { used += st.Used(); trash += st.TrashUsed() })
 	log.Info("nanos3 starting",
-		"version", version, "listen", *listen, "data", *dataDir,
+		"version", version, "listen", listenAddr, "data", *dataDir,
 		"buckets", len(registry.Names()), "used", used, "trash", trash, "tls", tlsOn)
 
-	switch {
-	case *tsTLS:
+	switch tlsMode {
+	case buckets.TLSTailscale:
 		if *tsSocket != "" {
 			tscert.TailscaledSocket = *tsSocket
 		}
-		if *listen == ":9000" { // untouched default: TLS implies the standard port
+		if listenAddr == ":9000" { // untouched default: TLS implies the standard port
 			httpSrv.Addr = ":443"
 		}
 		httpSrv.TLSConfig = &tls.Config{
@@ -344,14 +480,14 @@ func main() {
 			log.Warn("tailscale TLS enabled but tailnet reports no cert domains — enable MagicDNS + HTTPS certificates in the admin console")
 		}
 		err = httpSrv.ListenAndServeTLS("", "")
-	case *acmeHost != "":
+	case buckets.TLSACME:
 		m := &autocert.Manager{
 			Prompt:     autocert.AcceptTOS,
-			HostPolicy: acmeHostPolicy(*acmeHost, registry),
+			HostPolicy: acmeHostPolicy(acmeHostName, registry),
 			Cache:      autocert.DirCache(filepath.Join(registry.ConfigDirPath(), "acme")),
 			Email:      *acmeEmail,
 		}
-		if *listen == ":9000" { // untouched default: ACME implies the standard TLS port
+		if listenAddr == ":9000" { // untouched default: ACME implies the standard TLS port
 			httpSrv.Addr = ":443"
 		}
 		httpSrv.TLSConfig = m.TLSConfig()
@@ -361,9 +497,9 @@ func main() {
 				log.Warn("acme http listener failed (tls-alpn-01 on :443 still works)", "err", err)
 			}
 		}()
-		log.Info("automatic TLS enabled", "host", *acmeHost, "listen", httpSrv.Addr)
+		log.Info("automatic TLS enabled", "host", acmeHostName, "listen", httpSrv.Addr)
 		err = httpSrv.ListenAndServeTLS("", "")
-	case *tlsCert != "":
+	case buckets.TLSFiles:
 		err = httpSrv.ListenAndServeTLS(*tlsCert, *tlsKey)
 	default:
 		err = httpSrv.ListenAndServe()

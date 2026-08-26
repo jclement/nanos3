@@ -1,5 +1,11 @@
 # nanos3 on your tailnet, with TLS certs fetched straight from tailscaled.
 #
+# See examples/tailscale-serve/ for the alternative: let "tailscale serve"
+# terminate TLS and proxy to a plain-HTTP nanos3 that knows nothing about
+# Tailscale. That one is simpler to reason about; this one is better isolated,
+# because nanos3 sees each client's real tailnet address instead of trusting a
+# forwarded header.
+#
 # The tailscale sidecar joins your tailnet as machine "nanos3". nanos3 shares
 # its network namespace and serves HTTPS itself on :443, fetching (and
 # auto-renewing) the real Let's Encrypt certificate for
@@ -38,12 +44,23 @@ services:
 
   nanos3:
     image: ghcr.io/jclement/nanos3:latest
-    network_mode: service:tailscale # share the sidecar's namespace; nanos3 is only reachable via the tailnet
+    # Unlike examples/cloudflared/, this shares the sidecar's network namespace
+    # rather than sitting on a private network. It has to: nanos3 terminates
+    # TLS itself using the node's own ts.net certificate, so it must *be* the
+    # tailnet node, not a neighbour it proxies to. Nothing is published to the
+    # host either way — nanos3 is reachable only over the tailnet.
+    network_mode: service:tailscale
     depends_on:
       - tailscale
     environment:
       - NANOS3_TAILSCALE_TLS=true
       - NANOS3_LISTEN=:443
+      # No NANOS3_IP_HEADERS here on purpose: nothing is proxying. nanos3
+      # terminates TLS itself and already sees the real tailnet address of each
+      # client, so believing a forwarded header would only make an address that
+      # currently cannot be spoofed spoofable. Contrast with
+      # examples/cloudflared/, where TLS ends at the edge and the header is the
+      # only way back to the client.
       - NANOS3_SCRUB_INTERVAL=24h
       # Defaults for buckets created in the dashboard:
       - NANOS3_RETAIN=30d

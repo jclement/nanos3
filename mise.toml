@@ -2,6 +2,10 @@
 go = "1.26"
 goreleaser = "latest"
 golangci-lint = "latest"
+# The dashboard is a React SPA embedded into the binary: bun builds it, air
+# restarts the Go process while developing.
+bun = "latest"
+air = "latest"
 
 [env]
 # Every artifact is static and cross-compilable; nothing here needs libc.
@@ -13,10 +17,10 @@ CGO_ENABLED = "0"
 
 [tasks.setup]
 description = "Zero to runnable: fetch modules and build once"
-run = ["go mod download", "go build ./..."]
+run = ["go mod download", "bun install --cwd web", "mise run build"]
 
 [tasks.dev]
-description = "Run nanos3 against a throwaway data directory in ./tmp"
+description = "Hot-reload dev: Vite for React, air for Go"
 run = "./scripts/dev.sh"
 
 [tasks.test]
@@ -28,6 +32,7 @@ description = "Vet, lint and check formatting — never mutates files"
 run = """
 go vet ./...
 golangci-lint run
+(cd web && bun run typecheck)
 if [ -n "$(gofmt -l . | grep -v '^bin/')" ]; then
 	echo "these files need gofmt:"
 	gofmt -l . | grep -v '^bin/'
@@ -47,8 +52,17 @@ depends = ["lint", "test"]
 # Development
 # ---------------------------------------------------------------------------
 
+[tasks."build:web"]
+description = "Build the dashboard bundle that gets embedded into the binary"
+dir = "web"
+# Vite empties dist/ on every build, which takes the committed placeholder with
+# it. That placeholder is what lets //go:embed resolve on a fresh clone that has
+# never run the frontend build, so it has to be put back.
+run = ["bun install --frozen-lockfile", "bun run build", "touch dist/.gitkeep"]
+
 [tasks.build]
-description = "Build the nanos3 binary into ./bin"
+description = "Build the nanos3 binary into ./bin, dashboard included"
+depends = ["build:web"]
 run = "go build -o bin/nanos3 ."
 
 [tasks.install]

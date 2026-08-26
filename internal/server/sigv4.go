@@ -34,10 +34,10 @@ var emptySHA256 = hexSHA256(nil)
 
 // authInfo carries what the request handlers need after signature checks.
 type authInfo struct {
-	payloadHash string // value of x-amz-content-sha256 (or UNSIGNED-PAYLOAD)
-	readOnly    bool   // authenticated with the read-only credential
-	bucket      string // multi-bucket mode: the only bucket this key may touch
-	accessKey   string // the credential that signed this request
+	payloadHash string       // value of x-amz-content-sha256 (or UNSIGNED-PAYLOAD)
+	role        buckets.Role // what this credential is allowed to do
+	bucket      string       // multi-bucket mode: the only bucket this key may touch
+	accessKey   string       // the credential that signed this request
 	// Populated for the streaming (aws-chunked) payload variants:
 	signingKey []byte
 	amzDate    string
@@ -97,7 +97,7 @@ func (s *Server) verifyHeaderAuth(r *http.Request) (*authInfo, *apiError) {
 	if err != nil {
 		return nil, errAuthMalformed(err.Error())
 	}
-	secret, readOnly, keyBucket, apiErr := s.resolveCredential(cred)
+	secret, role, keyBucket, apiErr := s.resolveCredential(cred)
 	if apiErr != nil {
 		return nil, apiErr
 	}
@@ -143,7 +143,7 @@ func (s *Server) verifyHeaderAuth(r *http.Request) (*authInfo, *apiError) {
 	}
 	return &authInfo{
 		payloadHash: payloadHash,
-		readOnly:    readOnly,
+		role:        role,
 		bucket:      keyBucket,
 		accessKey:   cred.accessKey,
 		signingKey:  key,
@@ -162,7 +162,7 @@ func (s *Server) verifyPresigned(r *http.Request) (*authInfo, *apiError) {
 	if err != nil {
 		return nil, errAuthMalformed(err.Error())
 	}
-	secret, readOnly, keyBucket, apiErr := s.resolveCredential(cred)
+	secret, role, keyBucket, apiErr := s.resolveCredential(cred)
 	if apiErr != nil {
 		return nil, apiErr
 	}
@@ -209,7 +209,7 @@ func (s *Server) verifyPresigned(r *http.Request) (*authInfo, *apiError) {
 		s.log.Debug("presigned signature mismatch", "canonicalRequest", canonicalRequest)
 		return nil, errSignatureMismatch()
 	}
-	return &authInfo{payloadHash: payloadHash, readOnly: readOnly, bucket: keyBucket, accessKey: cred.accessKey}, nil
+	return &authInfo{payloadHash: payloadHash, role: role, bucket: keyBucket, accessKey: cred.accessKey}, nil
 }
 
 func validSignedHeaders(names []string) bool {
@@ -244,23 +244,23 @@ func validPayloadHash(value string) bool {
 
 // resolveCredential maps an access key ID to its secret, distinguishing the
 // primary (read-write) credential from the optional read-only one.
-func (s *Server) resolveCredential(cred *credential) (secret string, readOnly bool, bucket string, apiErr *apiError) {
+func (s *Server) resolveCredential(cred *credential) (secret string, role buckets.Role, bucket string, apiErr *apiError) {
 	invalid := &apiError{Code: "InvalidAccessKeyId", Status: http.StatusForbidden,
 		Message: "The AWS access key ID you provided does not exist in our records."}
 	if cred.accessKey == "" {
-		return "", false, "", invalid
+		return "", "", "", invalid
 	}
 	b, sec, role, ok := s.cfg.Registry.Lookup(cred.accessKey)
 	if !ok {
-		return "", false, "", invalid
+		return "", "", "", invalid
 	}
-	secret, readOnly, bucket = sec, role == buckets.RoleRO, b
+	secret, bucket = sec, b
 	// Any region is accepted (the region still participates in the signature);
 	// the service must be s3.
 	if cred.service != "s3" {
-		return "", false, "", errAuthMalformed("credential scope service must be s3")
+		return "", "", "", errAuthMalformed("credential scope service must be s3")
 	}
-	return secret, readOnly, bucket, nil
+	return secret, role, bucket, nil
 }
 
 func checkDate(amzDate, scopeDate string, now time.Time) *apiError {

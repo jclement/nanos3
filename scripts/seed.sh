@@ -7,41 +7,49 @@ cd "$(dirname "$0")/.."
 DATA=${NANOS3_DEV_DATA:-./tmp/data}
 PORT=${NANOS3_DEV_PORT:-9000}
 BASE="http://localhost:${PORT}"
+API="${BASE}/admin/api/v1"
 JAR=$(mktemp)
-trap 'rm -f "$JAR"' EXIT
+TMP=$(mktemp -d)
+trap 'rm -rf "$TMP" "$JAR"' EXIT
 
 if ! PASSWORD=$(cat "${DATA}/.nanos3/admin-password" 2>/dev/null); then
-  echo "no admin password at ${DATA}/.nanos3 — is 'mise run dev' running?" >&2
-  exit 1
+	echo "no admin password at ${DATA}/.nanos3 — is 'mise run dev' running?" >&2
+	exit 1
 fi
 
-curl -sf -c "$JAR" -X POST -H "Origin: ${BASE}" \
-  --data-urlencode "password=${PASSWORD}" "${BASE}/admin/login" -o /dev/null
-
-create() { # name, maxSize, retain, appendOnly
-  curl -s -b "$JAR" -X POST -H "Origin: ${BASE}" \
-    -d "name=$1&maxSize=$2&retain=$3${4:+&appendOnly=1}" "${BASE}/admin/buckets"
+json() { # method, path, body
+	curl -sf -b "$JAR" -c "$JAR" -X "$1" \
+		-H "Origin: ${BASE}" -H "Content-Type: application/json" \
+		${3:+--data "$3"} "${API}$2"
 }
 
-echo "creating buckets…"
-OUT=$(create photos 200GB 30d)
-create backups 1TiB 90d yes >/dev/null
-create scratch 0 0 >/dev/null
+json POST /session "{\"password\":\"${PASSWORD}\"}" >/dev/null
 
-KEY=$(grep -oE 'NANO[A-Z2-7]{16}' <<<"$OUT" | head -1)
-SECRET=$(grep -oE 'data-copy="[A-Za-z0-9_-]{40}"' <<<"$OUT" | head -1 | sed 's/data-copy="//;s/"//')
+echo "creating buckets…"
+json POST /buckets '{"name":"photos","maxSize":"200GB","retain":"30d"}' >/dev/null
+json POST /buckets '{"name":"backups","maxSize":"1TiB","retain":"90d","appendOnly":true}' >/dev/null
+json POST /buckets '{"name":"scratch","maxSize":"0","retain":"0"}' >/dev/null
+
+# Buckets no longer come with credentials, so mint them here — one per role, so
+# the dashboard shows all three.
+echo "minting keys…"
+RW=$(json POST /buckets/photos/keys '{"role":"rw","label":"the laptop"}')
+json POST /buckets/photos/keys '{"role":"ro","label":"the dashboard TV"}' >/dev/null
+json POST /buckets/backups/keys '{"role":"append","label":"the backup box"}' >/dev/null
+
+KEY=$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$RW")
+SECRET=$(sed -n 's/.*"secret":"\([^"]*\)".*/\1/p' <<<"$RW")
 
 if ! command -v rclone >/dev/null; then
-  echo "rclone not installed — buckets created, but no traffic generated."
-  exit 0
+	echo "rclone not installed — buckets and keys created, but no traffic generated."
+	exit 0
 fi
 
 echo "uploading sample objects…"
-TMP=$(mktemp -d); trap 'rm -rf "$TMP"; rm -f "$JAR"' EXIT
-for i in $(seq 1 14); do head -c $((RANDOM * 300 + 4096)) /dev/urandom > "$TMP/file-$i.bin"; done
-rclone --s3-provider Other --s3-endpoint "$BASE" --s3-force-path-style --s3-region us-east-1 \
-  --s3-access-key-id "$KEY" --s3-secret-access-key "$SECRET" \
-  copy "$TMP" :s3:photos/2026/ 2>&1 | grep -v NOTICE || true
+for i in $(seq 1 14); do head -c $((RANDOM * 300 + 4096)) /dev/urandom >"$TMP/file-$i.bin"; done
+rclone --s3-provider Other --s3-endpoint "$BASE" --s3-force-path-style --s3-region earth-1 \
+	--s3-access-key-id "$KEY" --s3-secret-access-key "$SECRET" \
+	copy "$TMP" :s3:photos/2026/ 2>&1 | grep -v NOTICE || true
 
 echo
-echo "done — open ${BASE}/admin  (password: ${PASSWORD})"
+echo "done — open the Vite URL from 'mise run dev'  (password: ${PASSWORD})"

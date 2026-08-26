@@ -1,0 +1,76 @@
+# nanos3 on your tailnet, with nanos3 knowing nothing about Tailscale.
+#
+# The tailscale sidecar joins your tailnet as machine "nanos3", terminates TLS
+# with the tailnet's certificate, and reverse-proxies to nanos3 over a private
+# compose network. nanos3 itself serves plain HTTP and has no Tailscale
+# configuration, no tailscaled socket, and no shared network namespace. Nothing
+# is published to the host.
+#
+# Compare examples/tailscale/, where nanos3 fetches the ts.net certificate
+# itself and serves HTTPS directly. That one needs no forwarded headers at all
+# (it sees real tailnet client addresses), at the cost of nanos3 having to be
+# the tailnet node. Pick this one if you would rather keep nanos3 generic.
+#
+# What tailscale serve sends to the backend, which is why this works:
+#   X-Forwarded-For    the client's tailnet address, Set (not appended)
+#   X-Forwarded-Proto  https
+#   Host               preserved unchanged -- required, because SigV4 signs it
+#
+# Setup:
+#   1. In the Tailscale admin console, enable MagicDNS and HTTPS certificates
+#      (DNS -> HTTPS Certificates -> Enable).
+#   2. Create an auth key (Settings -> Keys; a reusable, tagged key works well).
+#   3. cp .env.example .env  and fill in the values.
+#   4. docker compose up -d
+#   5. docker compose logs nanos3 | head   -> the first-run admin password
+#   6. Open https://nanos3.<your-tailnet>.ts.net/admin and check the "This
+#      connection" panel: it should show your tailnet IP, read from
+#      X-Forwarded-For.
+
+services:
+  tailscale:
+    image: tailscale/tailscale:latest
+    hostname: nanos3 # the tailnet machine name -> nanos3.<tailnet>.ts.net
+    environment:
+      - TS_AUTHKEY=${TS_AUTHKEY}
+      - TS_STATE_DIR=/var/lib/tailscale
+      # Terminate TLS here and proxy to the nanos3 service by name.
+      - TS_SERVE_CONFIG=/config/serve.json
+    volumes:
+      - tailscale-state:/var/lib/tailscale
+      - ./serve.json:/config/serve.json:ro
+    networks:
+      - edge
+    restart: unless-stopped
+
+  nanos3:
+    image: ghcr.io/jclement/nanos3:latest
+    # No ports: — reachable only from this network, i.e. only via the sidecar.
+    networks:
+      - edge
+    environment:
+      - NANOS3_LISTEN=:9000
+
+      # Read the client address from what tailscale serve sets. Safe here for
+      # one specific reason: no port is published, so the sidecar is the only
+      # thing that can reach nanos3. Publish a port and this becomes forgeable.
+      - NANOS3_IP_HEADERS=X-Forwarded-For
+
+      - NANOS3_SCRUB_INTERVAL=24h
+      # Defaults for buckets created in the dashboard:
+      - NANOS3_RETAIN=30d
+      - NANOS3_MAX_SIZE=${NANOS3_MAX_SIZE:-0}
+      # Optional: pin the dashboard password and the master key instead of
+      # letting nanos3 generate and store them in the data volume.
+      - NANOS3_ADMIN_PASSWORD=${NANOS3_ADMIN_PASSWORD:-}
+      - NANOS3_MASTER_KEY=${NANOS3_MASTER_KEY:-}
+    volumes:
+      - nanos3-data:/data
+    restart: unless-stopped
+
+networks:
+  edge:
+
+volumes:
+  tailscale-state:
+  nanos3-data:

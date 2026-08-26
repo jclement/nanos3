@@ -255,8 +255,17 @@ func (s *Server) liveStats() liveStats {
 			Trash:   humanBytes(sn.stats.TrashBytes),
 			Pct:     -1,
 		}
-		if cap := capacityFor(sn.stats); cap.Show {
-			row.Pct, row.Class = cap.BarPct, cap.Class
+		// Percentage of quota used, or -1 when the bucket is unlimited.
+		if sn.stats.MaxSize > 0 {
+			used := sn.stats.LiveBytes + sn.stats.TrashBytes + sn.stats.MultipartBytes
+			pct := float64(used) / float64(sn.stats.MaxSize) * 100
+			row.Pct = min(pct, 100)
+			switch {
+			case pct >= 90:
+				row.Class = "crit"
+			case pct >= 75:
+				row.Class = "warn"
+			}
 		}
 		out.Rows = append(out.Rows, row)
 	}

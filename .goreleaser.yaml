@@ -5,6 +5,13 @@ project_name: nanos3
 before:
   hooks:
     - go mod tidy
+    # The dashboard is embedded with //go:embed, so it has to exist before the
+    # Go build runs. Without this the release compiles cleanly and ships a
+    # binary whose /admin serves "dashboard bundle is missing".
+    - bun install --frozen-lockfile --cwd web
+    - bun run --cwd web build
+    # Vite empties dist/, removing the committed //go:embed placeholder.
+    - touch web/dist/.gitkeep
 
 builds:
   - id: nanos3

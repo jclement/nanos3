@@ -3,13 +3,15 @@ package server
 import (
 	"strings"
 	"testing"
+
+	"github.com/jclement/nanos3/internal/buckets"
 )
 
 // newMetricsEnv is newEnv with the Prometheus endpoint turned on.
 func newMetricsEnv(t *testing.T, appendOnly bool) *env {
 	t.Helper()
 	e := newEnv(t, appendOnly, 0)
-	e.server.cfg.Metrics = true
+	e.server.setLive(func(st *buckets.Settings) { st.Metrics = true })
 	return e
 }
 
@@ -51,7 +53,7 @@ func TestMetricsEndpoint(t *testing.T) {
 
 func TestMetricsLabelsEveryBucket(t *testing.T) {
 	e := newMetricsEnv(t, false)
-	if _, _, err := e.registry.CreateBucket("second", false, 0, 0); err != nil {
+	if _, err := e.registry.CreateBucket("second", false, 0, 0); err != nil {
 		t.Fatal(err)
 	}
 	resp, err := e.srv.Client().Get(e.url("/metrics"))

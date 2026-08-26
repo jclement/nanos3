@@ -10,12 +10,14 @@ import (
 	"encoding/xml"
 	"errors"
 	"io"
+	"io/fs"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -29,10 +31,34 @@ const maxXMLBody = 1 << 20 // request bodies for ?delete / CompleteMultipartUplo
 // all live in the registry — none of it is settable from the command line.
 type Config struct {
 	Registry *buckets.Registry
-	Region   string // reported by GetBucketLocation; any region is accepted for signing
-	Metrics  bool   // serve the /metrics endpoint (Prometheus text format)
-	Version  string
-	Admin    AdminConfig
+	// Settings are the effective process settings at startup: what the
+	// dashboard last saved, with any explicitly-supplied flag layered over it.
+	Settings buckets.Settings
+	// Locks maps a settings field to the flag or environment variable pinning
+	// it, so the dashboard can disable that control instead of accepting an
+	// edit the next restart would discard.
+	Locks map[string]string
+	// LogLevel is the live level the process logs at. The dashboard writes to
+	// it directly; nil disables changing the level from the UI.
+	LogLevel *slog.LevelVar
+	// Logs holds the recent log records the dashboard displays. nil hides the
+	// log viewer entirely.
+	Logs *LogBuffer
+	// UI is the built dashboard SPA. nil serves a page explaining how to build
+	// it, which is what a Go-only checkout gets.
+	UI fs.FS
+	// Network describes the socket this process actually bound, for display
+	// only. It is deliberately not settable from the dashboard: see resolveTLS
+	// in main for why the launcher owns the socket.
+	Network NetworkInfo
+	Version string
+	Admin   AdminConfig
+}
+
+// NetworkInfo is the read-only summary of how this process is listening.
+type NetworkInfo struct {
+	Listen string
+	TLS    string
 }
 
 // Server is the S3 API front end plus the admin UI.
@@ -43,6 +69,35 @@ type Server struct {
 	metrics metrics
 	admin   *adminState
 	events  *hub
+
+	// settings is swapped wholesale on every save so readers on the request
+	// path never take a lock. Fields needing a restart are stored here too,
+	// and simply are not consulted until the next boot.
+	settings atomic.Pointer[buckets.Settings]
+
+	// proxies is the parsed forwarding configuration. Like settings it is
+	// swapped wholesale rather than mutated, and for the same reason: it is
+	// rewritten by whichever request saves the proxy settings while every other
+	// request is reading it on the hot path.
+	proxies atomic.Pointer[proxyConfig]
+}
+
+// live returns the settings currently in force.
+func (s *Server) live() buckets.Settings { return *s.settings.Load() }
+
+// region is the region reported to clients.
+func (s *Server) region() string { return s.live().Region }
+
+// proxy is the forwarding configuration currently in force.
+func (s *Server) proxy() *proxyConfig { return s.proxies.Load() }
+
+// setLive swaps in a mutated copy of the running settings. Readers hold the
+// old pointer until their next Load, which is fine: every field here is a
+// hint for the next request, not state anything is mid-way through using.
+func (s *Server) setLive(mutate func(*buckets.Settings)) {
+	next := s.live()
+	mutate(&next)
+	s.settings.Store(&next)
 }
 
 // New creates a Server.
@@ -56,7 +111,13 @@ func New(cfg Config, log *slog.Logger) *Server {
 	if cfg.Registry == nil {
 		panic("server.New: Config.Registry is required")
 	}
+	if cfg.Settings.Region == "" {
+		cfg.Settings = buckets.DefaultSettings()
+	}
 	s := &Server{cfg: cfg, log: log, start: time.Now(), events: newHub()}
+	settings := cfg.Settings
+	s.settings.Store(&settings)
+	s.proxies.Store(parseProxyConfig(settings.IPHeaders, settings.IPPriority))
 	s.admin = newAdminState(cfg.Admin)
 	return s
 }
@@ -132,7 +193,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.log.Info("request",
 		"method", r.Method, "path", r.URL.Path, "query", r.URL.RawQuery,
 		"status", sr.status, "dur", took.Round(time.Microsecond).String(),
-		"remote", r.RemoteAddr)
+		"remote", s.clientAddrString(r))
 }
 
 func (s *Server) route(w http.ResponseWriter, r *http.Request) {
@@ -148,11 +209,17 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "text/plain")
 			io.WriteString(w, "ok\n")
 			return
-		case r.URL.Path == "/metrics" && s.cfg.Metrics && r.Method == http.MethodGet:
+		case r.URL.Path == "/metrics" && s.live().Metrics && r.Method == http.MethodGet:
 			s.handleMetrics(w)
 			return
+		// The admin API lives under /admin so one session cookie path covers
+		// both it and the dashboard, and so a bucket named "api" cannot
+		// collide with it in the root namespace the S3 API owns.
+		case strings.HasPrefix(r.URL.Path, "/admin/api/v1"):
+			s.serveAPI(w, r)
+			return
 		case r.URL.Path == "/admin" || strings.HasPrefix(r.URL.Path, "/admin/"):
-			s.serveAdmin(w, r)
+			s.serveSPA(w, r)
 			return
 		}
 	}
@@ -167,8 +234,16 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 	// request that merely named a real key ID must not keep it looking live
 	// when the admin is deciding what is safe to revoke.
 	s.cfg.Registry.TouchKey(auth.accessKey)
-	if auth.readOnly && r.Method != http.MethodGet && r.Method != http.MethodHead {
+	read := r.Method == http.MethodGet || r.Method == http.MethodHead
+	if !read && !auth.role.CanWrite() {
 		s.writeError(w, r, errAccessDenied("this credential is read-only"))
+		return
+	}
+	// An append-only credential may add objects but never remove one. The
+	// overwrite half is enforced per-object at the PUT itself, because whether
+	// a PUT replaces something is only knowable there.
+	if r.Method == http.MethodDelete && !auth.role.CanReplace() {
+		s.writeError(w, r, errAccessDenied("this credential is append-only and cannot delete"))
 		return
 	}
 	// A multi-bucket credential is scoped to exactly one bucket. Report
@@ -337,7 +412,7 @@ func (b *bucketCtx) bucketOp(w http.ResponseWriter, r *http.Request, auth *authI
 	q := r.URL.Query()
 	switch r.Method {
 	case http.MethodHead:
-		w.Header().Set("x-amz-bucket-region", b.cfg.Region)
+		w.Header().Set("x-amz-bucket-region", b.region())
 		w.WriteHeader(http.StatusOK)
 	case http.MethodGet:
 		b.bucketGet(w, r, q)
@@ -405,7 +480,7 @@ func (b *bucketCtx) bucketGet(w http.ResponseWriter, r *http.Request, q url.Valu
 	}
 	switch {
 	case q.Has("location"):
-		v := b.cfg.Region
+		v := b.region()
 		if v == "us-east-1" {
 			v = "" // S3 reports us-east-1 as an empty LocationConstraint
 		}
@@ -752,7 +827,7 @@ func (b *bucketCtx) objectOp(w http.ResponseWriter, r *http.Request, auth *authI
 			io.Copy(io.Discard, requestBody(r, auth))
 			b.writeError(w, r, &apiError{Code: "NotImplemented", Status: http.StatusNotImplemented, Message: "object ACLs and tags are not supported"})
 		case r.Header.Get("x-amz-copy-source") != "":
-			b.copyObject(w, r, key)
+			b.copyObject(w, r, auth, key)
 		case unknownObjectQuery(q, "PutObject"):
 			io.Copy(io.Discard, requestBody(r, auth))
 			b.writeError(w, r, &apiError{Code: "NotImplemented", Status: http.StatusNotImplemented, Message: "this object operation is not supported"})
@@ -880,9 +955,29 @@ func (b *bucketCtx) getObject(w http.ResponseWriter, r *http.Request, q url.Valu
 	http.ServeContent(w, r, "", meta.ModTime, f)
 }
 
+// putErr maps a store error from a write, but reports a precondition failure
+// the *server* imposed as what it actually is. An append-only credential that
+// gets a bare 412 cannot tell whether its own conditional header failed or the
+// role refused the replace, and that ambiguity is what lands in someone's
+// backup log at 3am. A precondition the client actually asked for still
+// reports as 412, because that is the honest answer to the question it asked.
+func putErr(err error, role buckets.Role, clientAskedForCondition bool) *apiError {
+	if errors.Is(err, store.ErrPrecondition) && !clientAskedForCondition && !role.CanReplace() {
+		return errAccessDenied("this credential is append-only and cannot replace an existing object")
+	}
+	return mapErr(err)
+}
+
 func (b *bucketCtx) putObject(w http.ResponseWriter, r *http.Request, auth *authInfo, key string) {
 	existing, _ := b.st.Stat(key)
 	cond := store.PutCondition{}
+	clientCond := r.Header.Get("If-None-Match") != "" || r.Header.Get("If-Match") != ""
+	// An append-only credential creates or fails. Expressing it as the
+	// existing if-absent condition means the store evaluates it under the same
+	// lock as the write, so there is no window between checking and replacing.
+	if !auth.role.CanReplace() {
+		cond.IfNoneMatch = true
+	}
 	if inm := r.Header.Get("If-None-Match"); inm != "" {
 		if inm != "*" {
 			b.writeError(w, r, &apiError{Code: "InvalidArgument", Status: http.StatusBadRequest, Message: "If-None-Match for PutObject must be *"})
@@ -922,7 +1017,7 @@ func (b *bucketCtx) putObject(w http.ResponseWriter, r *http.Request, auth *auth
 	body := requestBody(r, auth)
 	meta, err := b.st.PutConditional(key, contentType, body, expectedMD5, body.Checksums(), objectHeaders(r.Header), cond)
 	if err != nil {
-		b.writeError(w, r, mapErr(err))
+		b.writeError(w, r, putErr(err, auth.role, clientCond))
 		return
 	}
 	w.Header().Set("ETag", store.FormatETag(meta.ETag))
@@ -950,7 +1045,7 @@ func parseCopySource(v string) (string, string, string, error) {
 	return bucket, key, versionID, nil
 }
 
-func (b *bucketCtx) copyObject(w http.ResponseWriter, r *http.Request, dstKey string) {
+func (b *bucketCtx) copyObject(w http.ResponseWriter, r *http.Request, auth *authInfo, dstKey string) {
 	if r.Header.Get("x-amz-checksum-algorithm") != "" {
 		b.writeError(w, r, &apiError{Code: "NotImplemented", Status: http.StatusNotImplemented, Message: "selecting a new checksum during CopyObject is not supported"})
 		return
@@ -996,9 +1091,14 @@ func (b *bucketCtx) copyObject(w http.ResponseWriter, r *http.Request, dstKey st
 		}
 		headers = objectHeaders(r.Header)
 	}
-	meta, err := b.st.PutConditionalWithChecksumType(dstKey, contentType, f, nil, srcMeta.Checksums, srcMeta.ChecksumType, headers, store.PutCondition{})
+	// A copy is a write to the destination, so it obeys the same rule a PUT
+	// does: an append-only credential may create the destination, not replace it.
+	copyCond := store.PutCondition{IfNoneMatch: !auth.role.CanReplace()}
+	meta, err := b.st.PutConditionalWithChecksumType(dstKey, contentType, f, nil, srcMeta.Checksums, srcMeta.ChecksumType, headers, copyCond)
 	if err != nil {
-		b.writeError(w, r, mapErr(err))
+		// The x-amz-copy-source-if-* headers condition the *source*, so any
+		// precondition failure on the destination is the role's doing.
+		b.writeError(w, r, putErr(err, auth.role, false))
 		return
 	}
 	res := copyObjectResult{
@@ -1021,6 +1121,12 @@ func (b *bucketCtx) deleteObject(w http.ResponseWriter, r *http.Request, q url.V
 }
 
 func (b *bucketCtx) batchDelete(w http.ResponseWriter, r *http.Request, auth *authInfo) {
+	// DeleteObjects is a POST, so the DELETE-method gate never sees it. Any
+	// credential that cannot delete one object cannot delete a thousand.
+	if !auth.role.CanReplace() {
+		b.writeError(w, r, errAccessDenied("this credential is append-only and cannot delete"))
+		return
+	}
 	body, err := io.ReadAll(io.LimitReader(requestBody(r, auth), maxXMLBody))
 	if err != nil {
 		b.writeError(w, r, mapErr(err))
@@ -1210,9 +1316,12 @@ func (b *bucketCtx) completeMultipart(w http.ResponseWriter, r *http.Request, au
 			},
 		}
 	}
-	meta, err := b.st.CompleteMultipartForKey(q.Get("uploadId"), key, parts, checksumHeaderValues(r.Header))
+	// Completing a multipart upload lands an object at a key like any other
+	// write, so an append-only credential may create it but not replace one.
+	meta, err := b.st.CompleteMultipartForKey(q.Get("uploadId"), key, parts,
+		checksumHeaderValues(r.Header), store.PutCondition{IfNoneMatch: !auth.role.CanReplace()})
 	if err != nil {
-		b.writeError(w, r, mapErr(err))
+		b.writeError(w, r, putErr(err, auth.role, false))
 		return
 	}
 	res := completeMultipartUploadResult{

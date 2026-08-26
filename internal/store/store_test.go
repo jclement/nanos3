@@ -292,7 +292,7 @@ func TestMultipartKeyBindingAndMinimumPartSize(t *testing.T) {
 	}
 	_, err = s.CompleteMultipartForKey(id, "right", []CompletePart{
 		{Number: 1, ETag: e1}, {Number: 2, ETag: e2},
-	}, nil)
+	}, nil, PutCondition{})
 	if !errors.Is(err, ErrEntityTooSmall) {
 		t.Fatalf("complete = %v, want ErrEntityTooSmall", err)
 	}

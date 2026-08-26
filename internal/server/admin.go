@@ -8,10 +8,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"net"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -191,22 +189,23 @@ func (s *Server) adminNonce(r *http.Request) string {
 func (s *Server) setAdminCookie(w http.ResponseWriter, r *http.Request, nonce string, expiry time.Time) {
 	http.SetCookie(w, &http.Cookie{
 		Name: adminCookie, Value: s.adminCookieValue(nonce), Path: "/admin",
-		Expires: expiry, HttpOnly: true, Secure: r.TLS != nil, SameSite: http.SameSiteStrictMode,
+		Expires: expiry, HttpOnly: true, Secure: s.requestIsTLS(r), SameSite: http.SameSiteStrictMode,
 	})
 }
 
 func (s *Server) clearAdminCookie(w http.ResponseWriter, r *http.Request) {
 	http.SetCookie(w, &http.Cookie{
 		Name: adminCookie, Value: "", Path: "/admin", MaxAge: -1,
-		HttpOnly: true, Secure: r.TLS != nil, SameSite: http.SameSiteStrictMode,
+		HttpOnly: true, Secure: s.requestIsTLS(r), SameSite: http.SameSiteStrictMode,
 	})
 }
 
-func clientAddr(r *http.Request) string {
-	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
-		return host
-	}
-	return r.RemoteAddr
+// clientAddr is the address a password attempt is attributed to. It honours a
+// trusted proxy's forwarding header, because behind a sidecar every request
+// otherwise arrives from the loopback address and the whole installation would
+// share one rate-limit bucket.
+func (s *Server) clientAddr(r *http.Request) string {
+	return s.clientAddrString(r)
 }
 
 // sameOrigin guards state-changing requests. SameSite=Strict already blocks
@@ -230,175 +229,6 @@ func sameOrigin(r *http.Request) bool {
 
 // ---- routing ----
 
-func (s *Server) serveAdmin(w http.ResponseWriter, r *http.Request) {
-	// The admin UI is same-origin HTML with no third-party anything; lock it
-	// down so a stored object name can never become script on this origin.
-	w.Header().Set("Content-Security-Policy",
-		"default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "+
-			"connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
-	w.Header().Set("Referrer-Policy", "same-origin")
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-
-	path := strings.TrimSuffix(r.URL.Path, "/")
-	switch path {
-	case "/admin/htmx.js":
-		s.serveAdminAsset(w, r, htmxJS)
-		return
-	case "/admin/app.js":
-		s.serveAdminAsset(w, r, adminJS)
-		return
-	}
-
-	nonce := s.adminNonce(r)
-	authed := nonce != "" && s.admin.validSession(nonce)
-
-	if path == "/admin/login" {
-		s.adminLogin(w, r, authed)
-		return
-	}
-	if !authed {
-		s.adminRedirect(w, r, "/admin/login")
-		return
-	}
-	if r.Method != http.MethodGet && r.Method != http.MethodHead && !sameOrigin(r) {
-		http.Error(w, "cross-origin request refused", http.StatusForbidden)
-		return
-	}
-
-	switch {
-	case path == "/admin":
-		s.adminDashboard(w, r, nil)
-	case path == "/admin/events" && r.Method == http.MethodGet:
-		s.serveEvents(w, r)
-	case path == "/admin/password" && r.Method == http.MethodPost:
-		s.adminChangePassword(w, r)
-	case path == "/admin/logout":
-		s.admin.endSession(nonce)
-		s.clearAdminCookie(w, r)
-		s.adminRedirect(w, r, "/admin/login")
-	case path == "/admin/buckets" && r.Method == http.MethodPost:
-		s.adminCreateBucket(w, r)
-	case strings.HasPrefix(path, "/admin/b/"):
-		s.adminBucketRoute(w, r, strings.TrimPrefix(path, "/admin/b/"))
-	default:
-		http.NotFound(w, r)
-	}
-}
-
-// adminBucketRoute dispatches everything under /admin/b/<name>[/action].
-func (s *Server) adminBucketRoute(w http.ResponseWriter, r *http.Request, rest string) {
-	name, action, _ := strings.Cut(rest, "/")
-	name, err := url.PathUnescape(name)
-	if err != nil {
-		http.NotFound(w, r)
-		return
-	}
-	b, ok := s.cfg.Registry.Bucket(name)
-	if !ok {
-		http.NotFound(w, r)
-		return
-	}
-	post := r.Method == http.MethodPost
-	switch {
-	case action == "" && r.Method == http.MethodGet:
-		s.adminBucketPage(w, r, b, nil, false)
-	case action == "settings" && post:
-		s.adminUpdateSettings(w, r, b)
-	case action == "keys" && post:
-		s.adminCreateKey(w, r, b)
-	case action == "keys/reveal" && post:
-		s.adminRevealKey(w, r, b)
-	case action == "keys/revoke" && post:
-		s.adminRevokeKey(w, r, b)
-	case action == "delete" && post:
-		s.adminDeleteBucket(w, r, b)
-	default:
-		http.NotFound(w, r)
-	}
-}
-
-// adminRedirect sends the browser somewhere, in the way htmx understands when
-// the request came from htmx and the browser understands when it did not.
-func (s *Server) adminRedirect(w http.ResponseWriter, r *http.Request, to string) {
-	if r.Header.Get("HX-Request") != "" {
-		w.Header().Set("HX-Redirect", to)
-		w.WriteHeader(http.StatusOK)
-		return
-	}
-	http.Redirect(w, r, to, http.StatusSeeOther)
-}
-
-// ---- handlers ----
-
-func (s *Server) adminLogin(w http.ResponseWriter, r *http.Request, authed bool) {
-	if authed && r.Method == http.MethodGet {
-		s.adminRedirect(w, r, "/admin")
-		return
-	}
-	if r.Method != http.MethodPost {
-		s.renderAdmin(w, r, s.loginView(""))
-		return
-	}
-	if !sameOrigin(r) {
-		http.Error(w, "cross-origin request refused", http.StatusForbidden)
-		return
-	}
-	if err := r.ParseForm(); err != nil {
-		s.renderAdmin(w, r, s.loginView("malformed form submission"))
-		return
-	}
-	client := clientAddr(r)
-	if !s.admin.allowAttempt(client) {
-		s.log.Warn("admin login throttled", "remote", client)
-		w.WriteHeader(http.StatusTooManyRequests)
-		s.renderAdmin(w, r, s.loginView("too many attempts — wait a minute and try again"))
-		return
-	}
-	if !s.admin.checkPassword(r.PostFormValue("password")) {
-		s.log.Warn("admin login failed", "remote", client)
-		w.WriteHeader(http.StatusUnauthorized)
-		s.renderAdmin(w, r, s.loginView("incorrect password"))
-		return
-	}
-	nonce, expiry, err := s.admin.newSession()
-	if err != nil {
-		s.adminFail(w, r, err)
-		return
-	}
-	s.admin.clearAttempts(client)
-	s.setAdminCookie(w, r, nonce, expiry)
-	s.log.Info("admin login", "remote", client)
-	s.adminRedirect(w, r, "/admin")
-}
-
-func (s *Server) adminCreateBucket(w http.ResponseWriter, r *http.Request) {
-	if err := r.ParseForm(); err != nil {
-		s.adminDashboard(w, r, &banner{Kind: "error", Text: "malformed form submission"})
-		return
-	}
-	name := strings.TrimSpace(r.PostFormValue("name"))
-	appendOnly := r.PostFormValue("appendOnly") != ""
-	maxSize, err := buckets.ParseSize(r.PostFormValue("maxSize"))
-	if err != nil {
-		s.adminDashboard(w, r, &banner{Kind: "error", Text: "Max size: " + err.Error()})
-		return
-	}
-	retain, err := buckets.ParseDuration(r.PostFormValue("retain"))
-	if err != nil {
-		s.adminDashboard(w, r, &banner{Kind: "error", Text: "Retain: " + err.Error()})
-		return
-	}
-
-	b, fresh, err := s.cfg.Registry.CreateBucket(name, appendOnly, maxSize, retain)
-	if err != nil {
-		s.adminDashboard(w, r, &banner{Kind: "error", Text: createBucketMessage(name, err)})
-		return
-	}
-	s.log.Info("admin created bucket", "bucket", name, "appendOnly", appendOnly, "maxSize", maxSize, "retain", retain.String())
-	s.adminBucketPage(w, r, b, fresh, false)
-}
-
-// createBucketMessage turns a registry error into something a person can act on.
 func createBucketMessage(name string, err error) string {
 	switch {
 	case errors.Is(err, buckets.ErrBucketExists):
@@ -408,158 +238,4 @@ func createBucketMessage(name string, err error) string {
 	default:
 		return err.Error()
 	}
-}
-
-func (s *Server) adminUpdateSettings(w http.ResponseWriter, r *http.Request, b *buckets.Bucket) {
-	if err := r.ParseForm(); err != nil {
-		s.adminBucketMsg(w, r, b, &banner{Kind: "error", Text: "malformed form submission"})
-		return
-	}
-	appendOnly := r.PostFormValue("appendOnly") != ""
-	maxSize, err := buckets.ParseSize(r.PostFormValue("maxSize"))
-	if err != nil {
-		s.adminBucketMsg(w, r, b, &banner{Kind: "error", Text: "Max size: " + err.Error()})
-		return
-	}
-	retain, err := buckets.ParseDuration(r.PostFormValue("retain"))
-	if err != nil {
-		s.adminBucketMsg(w, r, b, &banner{Kind: "error", Text: "Retain: " + err.Error()})
-		return
-	}
-	if err := s.cfg.Registry.UpdateBucket(b.Name, appendOnly, maxSize, retain); err != nil {
-		s.adminBucketMsg(w, r, b, &banner{Kind: "error", Text: err.Error()})
-		return
-	}
-	s.log.Info("admin updated bucket", "bucket", b.Name, "appendOnly", appendOnly, "maxSize", maxSize, "retain", retain.String())
-	updated, _ := s.cfg.Registry.Bucket(b.Name)
-	s.adminBucketMsg(w, r, updated, &banner{Kind: "ok", Text: "Settings saved."})
-}
-
-func (s *Server) adminCreateKey(w http.ResponseWriter, r *http.Request, b *buckets.Bucket) {
-	if err := r.ParseForm(); err != nil {
-		s.adminBucketMsg(w, r, b, &banner{Kind: "error", Text: "malformed form submission"})
-		return
-	}
-	role := buckets.Role(r.PostFormValue("role"))
-	label := strings.TrimSpace(r.PostFormValue("label"))
-	if len(label) > 60 {
-		label = label[:60]
-	}
-	k, err := s.cfg.Registry.CreateKey(b.Name, role, label)
-	if err != nil {
-		s.adminBucketMsg(w, r, b, &banner{Kind: "error", Text: err.Error()})
-		return
-	}
-	s.log.Info("admin created key", "bucket", b.Name, "key", k.ID, "role", role)
-	updated, _ := s.cfg.Registry.Bucket(b.Name)
-	s.adminBucketPage(w, r, updated, []buckets.NewKey{k}, false)
-}
-
-func (s *Server) adminRevealKey(w http.ResponseWriter, r *http.Request, b *buckets.Bucket) {
-	if err := r.ParseForm(); err != nil {
-		s.adminBucketMsg(w, r, b, &banner{Kind: "error", Text: "malformed form submission"})
-		return
-	}
-	id := r.PostFormValue("id")
-	secret, err := s.cfg.Registry.Secret(b.Name, id)
-	if err != nil {
-		s.adminBucketMsg(w, r, b, &banner{Kind: "error", Text: "No such access key on this bucket."})
-		return
-	}
-	var shown buckets.NewKey
-	for _, k := range b.Keys {
-		if k.ID == id {
-			shown = buckets.NewKey{Key: k, Secret: secret}
-		}
-	}
-	s.log.Info("admin revealed key", "bucket", b.Name, "key", id, "remote", clientAddr(r))
-	s.adminBucketPage(w, r, b, []buckets.NewKey{shown}, true)
-}
-
-func (s *Server) adminRevokeKey(w http.ResponseWriter, r *http.Request, b *buckets.Bucket) {
-	if err := r.ParseForm(); err != nil {
-		s.adminBucketMsg(w, r, b, &banner{Kind: "error", Text: "malformed form submission"})
-		return
-	}
-	id := r.PostFormValue("id")
-	if err := s.cfg.Registry.RevokeKey(b.Name, id); err != nil {
-		s.adminBucketMsg(w, r, b, &banner{Kind: "error", Text: err.Error()})
-		return
-	}
-	s.log.Info("admin revoked key", "bucket", b.Name, "key", id)
-	updated, _ := s.cfg.Registry.Bucket(b.Name)
-	s.adminBucketMsg(w, r, updated, &banner{Kind: "ok", Text: "Key " + id + " revoked. Any client still using it now gets InvalidAccessKeyId."})
-}
-
-func (s *Server) adminDeleteBucket(w http.ResponseWriter, r *http.Request, b *buckets.Bucket) {
-	if err := r.ParseForm(); err != nil {
-		s.adminBucketMsg(w, r, b, &banner{Kind: "error", Text: "malformed form submission"})
-		return
-	}
-	// Deleting a bucket destroys every object in it. Typing the name is the
-	// only confirmation there is, so it is required rather than advisory.
-	if r.PostFormValue("confirm") != b.Name {
-		s.adminBucketMsg(w, r, b, &banner{Kind: "error", Text: "Type the bucket name exactly to confirm deletion."})
-		return
-	}
-	if err := s.cfg.Registry.DeleteBucket(b.Name, true); err != nil {
-		s.adminBucketMsg(w, r, b, &banner{Kind: "error", Text: err.Error()})
-		return
-	}
-	s.log.Warn("admin deleted bucket", "bucket", b.Name, "remote", clientAddr(r))
-	s.adminDashboard(w, r, &banner{Kind: "ok", Text: "Bucket " + b.Name + " and everything in it was deleted."})
-}
-
-// adminChangePassword rotates the stored password. Every existing session is
-// dropped, including this one: a password change is usually a response to
-// believing it leaked, and leaving other browsers signed in would defeat it.
-func (s *Server) adminChangePassword(w http.ResponseWriter, r *http.Request) {
-	if s.cfg.Admin.Fixed {
-		s.adminDashboard(w, r, &banner{Kind: "error",
-			Text: "This password comes from --admin-password / NANOS3_ADMIN_PASSWORD. Change it there and restart."})
-		return
-	}
-	if err := r.ParseForm(); err != nil {
-		s.adminDashboard(w, r, &banner{Kind: "error", Text: "malformed form submission"})
-		return
-	}
-	current := r.PostFormValue("current")
-	next := r.PostFormValue("next")
-	if !s.admin.checkPassword(current) {
-		s.adminDashboard(w, r, &banner{Kind: "error", Text: "The current password is not correct."})
-		return
-	}
-	if next != r.PostFormValue("confirm") {
-		s.adminDashboard(w, r, &banner{Kind: "error", Text: "The two new passwords do not match."})
-		return
-	}
-	if err := s.cfg.Registry.SetAdminPassword(next); err != nil {
-		s.adminDashboard(w, r, &banner{Kind: "error", Text: err.Error()})
-		return
-	}
-	s.admin.setPassword(next)
-	s.admin.endAllSessions()
-	s.clearAdminCookie(w, r)
-	s.log.Warn("admin password changed", "remote", clientAddr(r))
-	s.adminRedirect(w, r, "/admin/login")
-}
-
-func (s *Server) adminFail(w http.ResponseWriter, r *http.Request, err error) {
-	s.log.Error("admin request failed", "path", r.URL.Path, "err", err)
-	http.Error(w, "internal error", http.StatusInternalServerError)
-}
-
-// ---- static asset ----
-
-// serveAdminAsset serves one of the embedded scripts. They are versioned by
-// the binary, so they are safe to cache hard — the query string on the script
-// tag changes with the nanos3 version.
-func (s *Server) serveAdminAsset(w http.ResponseWriter, r *http.Request, body []byte) {
-	w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
-	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
-	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
-	if r.Method == http.MethodHead {
-		return
-	}
-	w.Write(body)
 }

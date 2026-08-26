@@ -16,6 +16,29 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      # The dashboard is embedded, so it is built first — and type-checked,
+      # which is the only thing that catches a broken SPA before a release.
+      - run: bun install --frozen-lockfile --cwd web
+      - run: bun run --cwd web typecheck
+      - run: bun run --cwd web build
+      - run: touch web/dist/.gitkeep
+
       - run: go vet ./...
       - run: go test -race ./...
       - run: go build ./...
+
+      # A release ships whatever is in web/dist; assert the binary actually
+      # carries a dashboard rather than the "not built" placeholder.
+      - name: Assert the dashboard is embedded
+        run: |
+          test -f web/dist/index.html || { echo "web/dist/index.html missing"; exit 1; }
+          go build -o /tmp/nanos3 .
+          /tmp/nanos3 --data /tmp/ci-data --listen 127.0.0.1:9123 &
+          for i in $(seq 1 40); do curl -sf -o /dev/null http://127.0.0.1:9123/healthz && break; sleep 0.25; done
+          code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:9123/admin)
+          kill %1
+          test "$code" = "200" || { echo "/admin returned $code — the bundle is not embedded"; exit 1; }

@@ -15,3 +15,16 @@ coverage.html
 *.log
 .env
 mise.local.toml
+
+# The SPA bundle is generated, but //go:embed needs the directory to exist for
+# `go build` to work on a fresh clone. So: let git descend into web/dist,
+# ignore everything the build puts there, and track only the placeholder.
+# Without the middle line the negation re-includes the whole bundle, and every
+# build dirties the tree with freshly-hashed asset names.
+!web/dist/
+web/dist/*
+!web/dist/.gitkeep
+node_modules/
+
+# TypeScript incremental build state, not source.
+*.tsbuildinfo

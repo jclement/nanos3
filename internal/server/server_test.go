@@ -43,10 +43,10 @@ func newRegistry(t *testing.T, appendOnly bool, maxSize int64) (*buckets.Registr
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, fresh, err := reg.CreateBucket(testBucket, appendOnly, maxSize, 0)
-	if err != nil {
+	if _, err := reg.CreateBucket(testBucket, appendOnly, maxSize, 0); err != nil {
 		t.Fatal(err)
 	}
+	fresh := seedKeys(t, reg, testBucket)
 	var rw, ro buckets.NewKey
 	for _, k := range fresh {
 		if k.Role == buckets.RoleRO {
@@ -62,7 +62,7 @@ func newEnv(t *testing.T, appendOnly bool, maxSize int64) *env {
 	t.Helper()
 	reg, rw, ro := newRegistry(t, appendOnly, maxSize)
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
-	s := New(Config{Registry: reg, Region: "us-east-1", Admin: AdminConfig{Password: testAdminPassword}}, log)
+	s := New(Config{Registry: reg, Settings: buckets.DefaultSettings(), Admin: AdminConfig{Password: testAdminPassword}}, log)
 	ts := httptest.NewServer(s)
 	t.Cleanup(ts.Close)
 	return &env{

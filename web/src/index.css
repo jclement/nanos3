@@ -1,0 +1,84 @@
+@import "tailwindcss";
+
+/* Dark mode is driven by a class on <html>, set before paint by the inline
+   script in index.html, so the three-state toggle (System/Light/Dark) can
+   override the media query rather than merely follow it. */
+@custom-variant dark (&:where(.dark, .dark *));
+
+/* Semantic tokens. Components never name a raw colour; they name a role, and
+   the role changes value under .dark. Charts and status colours read the same
+   variables so a theme change cannot leave one surface behind.
+
+   Fonts are deliberately local-only: nanos3 is routinely run on an isolated
+   tailnet or behind a tunnel with no egress, so a webfont request would hang
+   rather than fall back quickly. Inter and JetBrains Mono are used when the
+   machine already has them. */
+@theme {
+  --font-sans: Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, "SF Mono", Menlo, monospace;
+
+  --color-surface: #ffffff;
+  --color-canvas: #f1f5f9;
+  --color-sunken: #f8fafc;
+  --color-heading: #0f172a;
+  --color-body: #334155;
+  --color-muted: #64748b;
+  --color-border: #e2e8f0;
+  --color-hover: #f1f5f9;
+  --color-selected: #e0edff;
+  --color-accent: #2563eb;
+  --color-accent-fg: #ffffff;
+  --color-good: #16a34a;
+  --color-warn: #d97706;
+  --color-crit: #dc2626;
+  --color-header: #0f172a;
+  --color-header-fg: #e2e8f0;
+}
+
+.dark {
+  --color-surface: #111820;
+  --color-canvas: #0b1017;
+  --color-sunken: #0d141c;
+  --color-heading: #e8eef5;
+  --color-body: #b6c4d4;
+  --color-muted: #7d8fa3;
+  --color-border: #1e2a37;
+  --color-hover: #161f2a;
+  --color-selected: #16283f;
+  --color-accent: #4c9aff;
+  --color-accent-fg: #06101d;
+  --color-good: #3fb950;
+  --color-warn: #d29922;
+  --color-crit: #f85149;
+  --color-header: #070c12;
+  --color-header-fg: #cdd9e5;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  background: var(--color-canvas);
+  color: var(--color-body);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+  /* Never let the page scroll sideways; wide content scrolls inside its own
+     container instead. */
+  overflow-x: hidden;
+}
+
+/* Tabular numerals everywhere numbers are compared down a column. */
+.nums {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* A consistent focus ring for everything interactive. */
+:where(a, button, input, select, textarea, [tabindex]):focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 1px;
+  border-radius: 4px;
+}

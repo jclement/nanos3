@@ -42,12 +42,36 @@ const (
 type Role string
 
 const (
-	RoleRW Role = "rw" // full access to its bucket
-	RoleRO Role = "ro" // GET and HEAD only
+	RoleRW     Role = "rw"     // full access to its bucket
+	RoleRO     Role = "ro"     // GET and HEAD only
+	RoleAppend Role = "append" // may create new objects, never replace or delete one
 )
 
 // Valid reports whether r is a role this build understands.
-func (r Role) Valid() bool { return r == RoleRW || r == RoleRO }
+func (r Role) Valid() bool { return r == RoleRW || r == RoleRO || r == RoleAppend }
+
+// CanWrite reports whether the role may create objects at all.
+func (r Role) CanWrite() bool { return r == RoleRW || r == RoleAppend }
+
+// CanReplace reports whether the role may overwrite or delete an existing
+// object. This is the authorization half of immutability; a bucket's
+// AppendOnly flag is the other half, and the two are deliberately independent:
+// the bucket setting protects the data from every credential including a
+// stolen read-write one, while the role scopes a single credential.
+func (r Role) CanReplace() bool { return r == RoleRW }
+
+// Label is the role in the words the dashboard uses.
+func (r Role) Label() string {
+	switch r {
+	case RoleRW:
+		return "read-write"
+	case RoleRO:
+		return "read-only"
+	case RoleAppend:
+		return "append-only"
+	}
+	return string(r)
+}
 
 // Key is one S3 credential, scoped to exactly one bucket.
 type Key struct {
@@ -72,10 +96,13 @@ type Bucket struct {
 // Retain is the soft-delete window as a duration.
 func (b *Bucket) Retain() time.Duration { return time.Duration(b.RetainSecs) * time.Second }
 
-// config is the whole on-disk file.
+// config is the whole on-disk file. Settings is a pointer so a config written
+// by an older nanos3 — which had no settings block — is read as "use the
+// defaults" rather than as an all-zero Settings.
 type config struct {
-	Version int       `json:"version"`
-	Buckets []*Bucket `json:"buckets"`
+	Version  int       `json:"version"`
+	Settings *Settings `json:"settings,omitempty"`
+	Buckets  []*Bucket `json:"buckets"`
 }
 
 // loadConfig reads config.json, tolerating a missing file as "no buckets yet".
@@ -93,6 +120,11 @@ func loadConfig(path string) (*config, error) {
 	}
 	if c.Version != 1 {
 		return nil, fmt.Errorf("%s has version %d; this nanos3 understands version 1", path, c.Version)
+	}
+	if c.Settings != nil {
+		if err := c.Settings.Validate(); err != nil {
+			return nil, fmt.Errorf("%s: settings: %w", path, err)
+		}
 	}
 	for _, b := range c.Buckets {
 		if !ValidBucketName(b.Name) {

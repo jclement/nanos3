@@ -298,47 +298,37 @@ type NewKey struct {
 	Secret string
 }
 
-// CreateBucket creates a bucket with the given settings, its directory tree,
-// and an initial read-write plus read-only key pair.
-func (r *Registry) CreateBucket(name string, appendOnly bool, maxSize int64, retain time.Duration) (*Bucket, []NewKey, error) {
+// CreateBucket creates a bucket with the given settings and its directory
+// tree. It mints no credentials: creating somewhere to put data and handing
+// out a key to write it are separate decisions, and auto-created keys are
+// credentials nobody asked for that still have to be revoked.
+func (r *Registry) CreateBucket(name string, appendOnly bool, maxSize int64, retain time.Duration) (*Bucket, error) {
 	if !ValidBucketName(name) {
 		if Reserved(name) {
-			return nil, nil, ErrReserved
+			return nil, ErrReserved
 		}
-		return nil, nil, fmt.Errorf("%q is not a valid bucket name", name)
+		return nil, fmt.Errorf("%q is not a valid bucket name", name)
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.find(name) != nil {
-		return nil, nil, ErrBucketExists
+		return nil, ErrBucketExists
 	}
 	now := time.Now().UTC()
 	b := &Bucket{Name: name, Created: now, AppendOnly: appendOnly, MaxSize: maxSize, RetainSecs: int64(retain / time.Second)}
-	var fresh []NewKey
-	for _, spec := range []struct {
-		role  Role
-		label string
-	}{{RoleRW, "read-write"}, {RoleRO, "read-only"}} {
-		k, err := r.mintKey(spec.role, spec.label, now)
-		if err != nil {
-			return nil, nil, err
-		}
-		b.Keys = append(b.Keys, k.Key)
-		fresh = append(fresh, k)
-	}
 
 	st, err := store.Open(r.bucketDir(name), store.Options{AppendOnly: appendOnly, MaxSize: maxSize, Retain: retain})
 	if err != nil {
-		return nil, nil, fmt.Errorf("creating bucket directory: %w", err)
+		return nil, fmt.Errorf("creating bucket directory: %w", err)
 	}
 	r.cfg.Buckets = append(r.cfg.Buckets, b)
 	if err := saveConfig(r.confPath, r.cfg); err != nil {
 		r.cfg.Buckets = r.cfg.Buckets[:len(r.cfg.Buckets)-1]
-		return nil, nil, err
+		return nil, err
 	}
 	r.stores[name] = st
 	r.reindexKeys()
-	return cloneBucket(b), fresh, nil
+	return cloneBucket(b), nil
 }
 
 // mintKey generates a unique access key ID and its derived secret. Callers
