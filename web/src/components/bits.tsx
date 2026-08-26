@@ -1,6 +1,6 @@
 import { useEffect, useState, type ReactNode } from "react";
-import { Check, Copy } from "lucide-react";
-import { Button, Panel } from "./ui";
+import { AlertTriangle, Check, CheckCircle2, Copy, X } from "lucide-react";
+import { Button } from "./ui";
 
 // Copy-to-clipboard that confirms in place. Access keys and endpoints are the
 // whole reason this dashboard exists, so copying them has to be one click and
@@ -102,37 +102,69 @@ export function Confirm({
   );
 }
 
-// Toasts report the result of a mutation without stealing focus.
+// Toasts report the result of a mutation. They are fixed to the viewport
+// because the thing being reported on is often a form far down a long page —
+// a banner at the top of Settings is invisible to someone submitting the
+// password panel at the bottom, which is exactly how this started.
 export type Toast = { id: number; kind: "ok" | "error"; text: string };
 
 let nextId = 1;
+
 export function useToasts() {
   const [toasts, setToasts] = useState<Toast[]>([]);
+  const dismiss = (id: number) => setToasts((t) => t.filter((x) => x.id !== id));
   const push = (kind: Toast["kind"], text: string) => {
     const id = nextId++;
     setToasts((t) => [...t, { id, kind, text }]);
-    setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), 4000);
+    // Successes fade; failures wait to be read. Auto-dismissing an error the
+    // operator has not looked at yet just loses it more slowly.
+    if (kind === "ok") setTimeout(() => dismiss(id), 4000);
   };
   return {
     toasts,
+    dismiss,
     ok: (text: string) => push("ok", text),
     fail: (text: string) => push("error", text),
   };
 }
 
-export function Toasts({ toasts }: { toasts: Toast[] }) {
+export function Toasts({
+  toasts,
+  onDismiss,
+}: {
+  toasts: Toast[];
+  onDismiss: (id: number) => void;
+}) {
   if (!toasts.length) return null;
   return (
-    <div className="pointer-events-none fixed bottom-4 left-1/2 z-50 flex -translate-x-1/2 flex-col gap-2 px-4 md:left-auto md:right-4 md:translate-x-0">
+    <div
+      // aria-live so a screen reader announces the result without focus moving.
+      role="status"
+      aria-live="polite"
+      className="pointer-events-none fixed inset-x-0 bottom-0 z-50 flex flex-col items-center gap-2 p-3 md:inset-x-auto md:right-4 md:items-end"
+      style={{ paddingBottom: "max(0.75rem, env(safe-area-inset-bottom))" }}
+    >
       {toasts.map((t) => (
-        <Panel
+        <div
           key={t.id}
-          className={`pointer-events-auto min-w-64 text-sm shadow-lg ${
+          className={`pointer-events-auto flex w-full max-w-sm items-start gap-2 rounded-lg border bg-surface p-3 text-sm shadow-lg ${
             t.kind === "ok" ? "border-good/50" : "border-crit/50"
           }`}
         >
-          <span className={t.kind === "ok" ? "text-good" : "text-crit"}>{t.text}</span>
-        </Panel>
+          {t.kind === "ok" ? (
+            <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-good" />
+          ) : (
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-crit" />
+          )}
+          <span className="min-w-0 flex-1 text-heading">{t.text}</span>
+          <button
+            onClick={() => onDismiss(t.id)}
+            aria-label="Dismiss"
+            className="shrink-0 text-muted hover:text-heading"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
       ))}
     </div>
   );

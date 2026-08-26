@@ -38,14 +38,13 @@ export function BucketPage() {
   const { bucket } = useParams({ from: "/b/$bucket" });
   const qc = useQueryClient();
   const nav = useNavigate();
-  const { toasts, ok } = useToasts();
+  const { toasts, dismiss, ok, fail } = useToasts();
 
   const [minted, setMinted] = useState<Minted[]>([]);
   const [revealed, setRevealed] = useState<Record<string, string>>({});
   const [newKey, setNewKey] = useState({ role: "rw", label: "" });
   const [showKeyForm, setShowKeyForm] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
-  const [error, setError] = useState("");
 
   const q = useQuery({
     queryKey: ["bucket", bucket],
@@ -66,7 +65,7 @@ export function BucketPage() {
       setNewKey({ role: "rw", label: "" });
       qc.invalidateQueries({ queryKey: ["bucket", bucket] });
     },
-    onError: (e) => setError(e instanceof ApiError ? e.message : "Could not create the key"),
+    onError: (e) => fail(e instanceof ApiError ? e.message : "Could not create the key"),
   });
 
   const reveal = useMutation({
@@ -81,6 +80,7 @@ export function BucketPage() {
       ok("Key revoked");
       qc.invalidateQueries({ queryKey: ["bucket", bucket] });
     },
+    onError: (e) => fail(e instanceof ApiError ? e.message : "Could not revoke the key"),
   });
 
   const save = useMutation({
@@ -90,7 +90,7 @@ export function BucketPage() {
       setSettings(null);
       qc.invalidateQueries({ queryKey: ["bucket", bucket] });
     },
-    onError: (e) => setError(e instanceof ApiError ? e.message : "Could not save"),
+    onError: (e) => fail(e instanceof ApiError ? e.message : "Could not save"),
   });
 
   const destroy = useMutation({
@@ -99,6 +99,7 @@ export function BucketPage() {
       qc.invalidateQueries({ queryKey: ["overview"] });
       nav({ to: "/" });
     },
+    onError: (e) => fail(e instanceof ApiError ? e.message : "Could not delete the bucket"),
   });
 
   if (q.isLoading) return <Skeleton rows={6} />;
@@ -122,8 +123,6 @@ export function BucketPage() {
           </Button>
         </Link>
       </div>
-
-      {error && <Banner kind="error" onDismiss={() => setError("")}>{error}</Banner>}
 
       {minted.length > 0 && (
         <Section title="Save these credentials" note="shown once">
@@ -329,7 +328,7 @@ export function BucketPage() {
           destroy.mutate();
         }}
       />
-      <Toasts toasts={toasts} />
+      <Toasts toasts={toasts} onDismiss={dismiss} />
     </>
   );
 }

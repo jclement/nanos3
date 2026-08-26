@@ -24,7 +24,7 @@ type Overview = {
 
 export function Overview() {
   const qc = useQueryClient();
-  const { toasts, ok } = useToasts();
+  const { toasts, dismiss, ok, fail } = useToasts();
   const [open, setOpen] = useState(false);
   const [form, setForm] = useState({ name: "", appendOnly: false, maxSize: "0", retain: "0" });
   const [error, setError] = useState("");
@@ -40,7 +40,11 @@ export function Overview() {
       setError("");
       qc.invalidateQueries({ queryKey: ["overview"] });
     },
-    onError: (e) => setError(e instanceof ApiError ? e.message : "Could not create the bucket"),
+    onError: (e) => {
+      const msg = e instanceof ApiError ? e.message : "Could not create the bucket";
+      setError(msg);
+      fail(msg);
+    },
   });
 
   const t = q.data?.totals;
@@ -156,7 +160,7 @@ export function Overview() {
           </TableWrap>
         )}
       </Section>
-      <Toasts toasts={toasts} />
+      <Toasts toasts={toasts} onDismiss={dismiss} />
     </>
   );
 }

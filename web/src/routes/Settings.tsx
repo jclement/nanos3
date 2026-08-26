@@ -29,8 +29,8 @@ type Payload = {
 
 export function SettingsPage() {
   const qc = useQueryClient();
-  const { toasts, ok } = useToasts();
-  const [error, setError] = useState("");
+  const { toasts, dismiss, ok, fail } = useToasts();
+  const [pwError, setPwError] = useState("");
   const [runtime, setRuntime] = useState<Settings | null>(null);
   const [proxy, setProxy] = useState<Settings | null>(null);
   const [pw, setPw] = useState({ password: "", confirm: "" });
@@ -41,18 +41,24 @@ export function SettingsPage() {
     mutationFn: (body: Record<string, unknown>) => put<Payload>("/settings", body),
     onSuccess: () => {
       ok("Settings saved");
-      setError("");
       setRuntime(null);
       setProxy(null);
       qc.invalidateQueries({ queryKey: ["settings"] });
     },
-    onError: (e) => setError(e instanceof ApiError ? e.message : "Could not save"),
+    onError: (e) => fail(e instanceof ApiError ? e.message : "Could not save"),
   });
 
   const changePw = useMutation({
     mutationFn: () => post("/password", pw),
-    onSuccess: () => qc.invalidateQueries(),
-    onError: (e) => setError(e instanceof ApiError ? e.message : "Could not change the password"),
+    onSuccess: () => {
+      setPwError("");
+      qc.invalidateQueries();
+    },
+    onError: (e) => {
+      const msg = e instanceof ApiError ? e.message : "Could not change the password";
+      setPwError(msg);
+      fail(msg);
+    },
   });
 
   if (!q.data) return <div className="text-sm text-muted">Loading…</div>;
@@ -63,8 +69,6 @@ export function SettingsPage() {
 
   return (
     <>
-      {error && <Banner kind="error" onDismiss={() => setError("")}>{error}</Banner>}
-
       <Section title="Runtime" note="applies immediately">
         <Panel>
           <form
@@ -251,6 +255,7 @@ export function SettingsPage() {
                 changePw.mutate();
               }}
             >
+              {pwError && <Banner kind="error" onDismiss={() => setPwError("")}>{pwError}</Banner>}
               <div className="grid gap-x-4 md:grid-cols-2">
                 <Field label="New password">
                   <Input
@@ -287,7 +292,7 @@ export function SettingsPage() {
         <Pill>{q.data.settings.logLevel}</Pill>
         <Pill>{q.data.settings.region}</Pill>
       </div>
-      <Toasts toasts={toasts} />
+      <Toasts toasts={toasts} onDismiss={dismiss} />
     </>
   );
 }
