@@ -368,7 +368,7 @@ func (s *Server) apiBucketDetail(w http.ResponseWriter, r *http.Request, b *buck
 	}
 	apiOK(w, map[string]any{
 		"name": b.Name, "appendOnly": b.AppendOnly, "maxSize": b.MaxSize,
-		"endpoint": s.publicBase(r), "connect": s.connectCommand(r, b.Name),
+		"endpoint": s.publicBase(r), "region": s.region(), "connect": s.connectCommand(r, b.Name),
 		"retainSecs": b.RetainSecs, "created": b.Created.Format(time.RFC3339),
 		"keys": keys,
 		"stats": map[string]any{

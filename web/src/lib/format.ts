@@ -44,3 +44,13 @@ export function duration(secs: number): string {
 export function retainLabel(secs: number): string {
   return secs === 0 ? "off" : duration(secs);
 }
+
+// Lossless counterpart of duration(), for pre-filling editable fields: the
+// largest unit that divides evenly, so the value survives a save untouched.
+export function exactDuration(secs: number): string {
+  if (secs === 0) return "0";
+  if (secs % 86400 === 0) return `${secs / 86400}d`;
+  if (secs % 3600 === 0) return `${secs / 3600}h`;
+  if (secs % 60 === 0) return `${secs / 60}m`;
+  return `${secs}s`;
+}

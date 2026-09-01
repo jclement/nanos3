@@ -48,6 +48,7 @@ func (s *Server) connectCommand(r *http.Request, bucket string) string {
 		"rclone lsf :s3:" + bucket + " \\",
 		"  --s3-provider Other \\",
 		"  --s3-endpoint " + s.publicBase(r) + " \\",
+		"  --s3-region " + s.region() + " \\",
 		"  --s3-access-key-id <access key> \\",
 		"  --s3-secret-access-key <secret> \\",
 		"  --s3-force-path-style",

@@ -3,7 +3,7 @@ import { Link, useNavigate, useParams } from "@tanstack/react-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { FolderOpen, KeyRound, Plus, Trash2 } from "lucide-react";
 import { get, post, patch, del, ApiError } from "../lib/api";
-import { bytes, count, when } from "../lib/format";
+import { bytes, count, exactDuration, when } from "../lib/format";
 import {
   Banner, Button, Checkbox, Empty, Field, Input, Panel, Pill, Section,
   Select, Skeleton, Stat, TableWrap, Td, Th,
@@ -16,7 +16,7 @@ type Key = {
 };
 type Detail = {
   name: string; appendOnly: boolean; maxSize: number; retainSecs: number;
-  endpoint: string; connect: string;
+  endpoint: string; region: string; connect: string;
   keys: Key[];
   stats: { objects: number; bytes: number; trash: number; trashVersions: number; multipart: number; uploads: number };
 };
@@ -53,7 +53,7 @@ export function BucketPage() {
   const [settings, setSettings] = useState<{ maxSize: string; retain: string; appendOnly: boolean } | null>(null);
   const form = settings ?? {
     maxSize: String(q.data?.maxSize ?? 0),
-    retain: q.data ? `${q.data.retainSecs}s` : "0",
+    retain: q.data ? exactDuration(q.data.retainSecs) : "0",
     appendOnly: q.data?.appendOnly ?? false,
   };
 
@@ -259,6 +259,9 @@ export function BucketPage() {
             <span className="text-xs text-muted">Endpoint</span>
             <code className="nums rounded bg-sunken px-2 py-1 text-xs">{q.data.endpoint}</code>
             <CopyButton value={q.data.endpoint} />
+            <span className="text-xs text-muted">Region</span>
+            <code className="nums rounded bg-sunken px-2 py-1 text-xs">{q.data.region}</code>
+            <CopyButton value={q.data.region} />
           </div>
           <div className="relative">
             <pre className="nums overflow-x-auto rounded-lg bg-sunken p-3 text-xs leading-relaxed text-body">
