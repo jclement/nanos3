@@ -262,3 +262,24 @@ func TestClientSuppliedPreconditionStillReports412(t *testing.T) {
 		t.Errorf("append+If-None-Match status = %d, want 412", resp.StatusCode)
 	}
 }
+
+// The bucket flag must not relabel that answer either. Clients retry a
+// create-once PUT whose response was lost, and recognise their own object by
+// the 412; a 403 reads as a permission failure instead.
+func TestAppendOnlyBucketReports412ForIfNoneMatch(t *testing.T) {
+	e := newEnv(t, true, 0)
+	wantStatus(t, e.put(t, "a.txt", []byte("one"), nil), http.StatusOK)
+
+	resp := e.put(t, "a.txt", []byte("two"), map[string]string{"If-None-Match": "*"})
+	readBody(t, resp)
+	if resp.StatusCode != http.StatusPreconditionFailed {
+		t.Errorf("If-None-Match status = %d, want 412", resp.StatusCode)
+	}
+
+	// Without the header the refusal is still the store's own.
+	resp = e.put(t, "a.txt", []byte("two"), nil)
+	body := string(readBody(t, resp))
+	if resp.StatusCode != http.StatusForbidden || !strings.Contains(body, "ObjectImmutable") {
+		t.Errorf("plain overwrite = %d %s, want 403 ObjectImmutable", resp.StatusCode, body)
+	}
+}

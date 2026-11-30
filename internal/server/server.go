@@ -1017,6 +1017,11 @@ func (b *bucketCtx) putObject(w http.ResponseWriter, r *http.Request, auth *auth
 	body := requestBody(r, auth)
 	meta, err := b.st.PutConditional(key, contentType, body, expectedMD5, body.Checksums(), objectHeaders(r.Header), cond)
 	if err != nil {
+		// The bucket flag refuses before the store looks at the precondition,
+		// but a client that asked "only if absent" is owed that answer.
+		if errors.Is(err, store.ErrAppendOnly) && r.Header.Get("If-None-Match") != "" {
+			err = store.ErrPrecondition
+		}
 		b.writeError(w, r, putErr(err, auth.role, clientCond))
 		return
 	}
